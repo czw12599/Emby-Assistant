@@ -17,16 +17,18 @@ from pydantic import BaseModel
 
 ALIST_MOUNT = "/" + os.getenv("ALIST_MOUNT", "/115").strip("/")
 # AList 地址/账号：环境变量作默认值，页面保存的配置（/data/alist.json）优先。
-# 页面填用户名密码后只存换到的令牌，不存密码原文。
+# 令牌（JWT）有有效期，过期后用存下的用户名密码自动重新登录续期；
+# 密码只存数据卷 alist.json（0600），不回显、不进日志、不进仓库。
 _CFG_FILE = Path(os.getenv("DATA_DIR", "/data")) / "alist.json"
 _cfg = {"url": os.getenv("ALIST_URL", "").rstrip("/"),
         "username": "",
+        "password": "",
         "token": os.getenv("ALIST_TOKEN", "").strip()}
 try:
     _saved = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
-    for _k in ("url", "username", "token"):
+    for _k in ("url", "username", "password", "token"):
         if _saved.get(_k):
-            _cfg[_k] = str(_saved[_k]).strip()
+            _cfg[_k] = str(_saved[_k]) if _k == "password" else str(_saved[_k]).strip()
     _cfg["url"] = _cfg["url"].rstrip("/")
 except Exception:
     pass
@@ -47,6 +49,41 @@ def _save_cfg() -> None:
         os.chmod(_CFG_FILE, 0o600)
     except Exception:
         pass
+
+def _alist_login(url: str, username: str, password: str) -> str:
+    """用账号密码登录 AList 换令牌，失败抛 RuntimeError（不带密码）。"""
+    req = urllib.request.Request(
+        f"{url}/api/auth/login",
+        data=json.dumps({"username": username, "password": password}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    token = str((data.get("data") or {}).get("token") or "")
+    if data.get("code") != 200 or not token:
+        raise RuntimeError(f"AList 登录失败：{data.get('message') or '未返回令牌'}")
+    return token
+
+
+def _refresh_token() -> bool:
+    """令牌过期时用存下的账号密码重新登录换新令牌并落盘。"""
+    if not (_cfg["url"] and _cfg["username"] and _cfg["password"]):
+        return False
+    try:
+        _cfg["token"] = _alist_login(_cfg["url"], _cfg["username"],
+                                     _cfg["password"])
+        _save_cfg()
+    except Exception as exc:
+        log(f"AList 令牌自动续期失败：{exc}")
+        return False
+    log("AList 令牌已过期，已自动重新登录续期")
+    return True
+
+
+def _token_expired(data: dict) -> bool:
+    msg = str(data.get("message") or "").lower()
+    return data.get("code") == 401 or "token is expired" in msg \
+        or "token expired" in msg
+
 
 STRM_DIR = os.getenv("STRM_DIR", "/strm")
 INTERVAL_MIN = int(os.getenv("INTERVAL_MIN", "0"))  # 0=不定时，面板手动生成
@@ -117,24 +154,40 @@ def log(msg: str) -> None:
 
 
 def http_json(url: str, payload: dict) -> dict:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json",
-                 **({"Authorization": alist_token()} if alist_token() else {})},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    for attempt in (0, 1):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": alist_token()} if alist_token() else {})},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0 and _refresh_token():
+                continue
+            raise
+        if attempt == 0 and _token_expired(data) and _refresh_token():
+            continue
+        return data
+    return data
 
 
 def http_get(url: str) -> bytes:
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": alist_token()} if alist_token() else {},
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.read()
+    for attempt in (0, 1):
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": alist_token()} if alist_token() else {},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0 and _refresh_token():
+                continue
+            raise
 
 
 def list_dir(path: str) -> list[dict]:
@@ -297,7 +350,8 @@ class SyncBody(BaseModel):
 @router.get("/api/strm/status")
 def strm_status() -> dict:
     return {"alist": alist_url(), "username": _cfg["username"],
-            "has_token": bool(alist_token()), "mount": ALIST_MOUNT,
+            "has_token": bool(alist_token()),
+            "has_password": bool(_cfg["password"]), "mount": ALIST_MOUNT,
             "auto": _auto_status(), **_state}
 
 
@@ -314,23 +368,17 @@ def strm_alist(body: AlistBody) -> dict:
     if url and "://" not in url:
         url = "http://" + url
     url = url or alist_url()
-    username = body.username.strip()
+    username = body.username.strip() or _cfg["username"]
+    password = body.password or _cfg["password"]
     token = alist_token()
     try:
         if body.password:
-            if not username:
+            if not body.username.strip():
                 return {"ok": False, "message": "填了密码也要填用户名"}
-            req = urllib.request.Request(
-                f"{url}/api/auth/login",
-                data=json.dumps({"username": username,
-                                 "password": body.password}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-            token = str((data.get("data") or {}).get("token") or "")
-            if data.get("code") != 200 or not token:
-                return {"ok": False,
-                        "message": f"AList 登录失败：{data.get('message') or '未返回令牌'}"}
+            try:
+                token = _alist_login(url, username, body.password)
+            except RuntimeError as exc:
+                return {"ok": False, "message": str(exc)}
         req = urllib.request.Request(
             f"{url}/api/fs/list",
             data=json.dumps({"path": ALIST_MOUNT, "refresh": True}).encode(),
@@ -339,12 +387,26 @@ def strm_alist(body: AlistBody) -> dict:
             method="POST")
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
+        if data.get("code") != 200 and _token_expired(data) and password \
+                and not body.password:
+            # 旧令牌过期且已存密码：自动重新登录换新令牌再测一次
+            token = _alist_login(url, username, password)
+            req = urllib.request.Request(
+                f"{url}/api/fs/list",
+                data=json.dumps({"path": ALIST_MOUNT, "refresh": True}).encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": token},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
         if data.get("code") != 200:
+            hint = ("；令牌已过期，请重新填密码保存一次，之后自动续期"
+                    if _token_expired(data) and not password else "")
             return {"ok": False,
-                    "message": f"连接测试失败（{ALIST_MOUNT}）：{data.get('message')}"}
+                    "message": f"连接测试失败（{ALIST_MOUNT}）：{data.get('message')}{hint}"}
     except Exception as exc:
         return {"ok": False, "message": f"连接失败：{exc}"}
-    _cfg.update(url=url, username=username or _cfg["username"], token=token)
+    _cfg.update(url=url, username=username, password=password, token=token)
     try:
         _save_cfg()
     except Exception as exc:
@@ -585,8 +647,8 @@ async function refresh(){
   alist.textContent=j.alist; mount.textContent=j.mount;
   if(!window._alistFilled){ window._alistFilled=true;
     alistUrl.value=j.alist||''; alistUser.value=j.username||''; }
-  alistState.textContent=j.has_token?'已保存登录令牌':'未登录（访客模式）';
-  alistPass.placeholder=j.has_token?'已保存，留空不改密码':'AList 密码';
+  alistState.textContent=j.has_password?'已保存账号，令牌自动续期':(j.has_token?'已保存登录令牌':'未登录（访客模式）');
+  alistPass.placeholder=j.has_password?'已保存，留空不改密码':(j.has_token?'令牌已过期，请重新填密码保存一次，之后自动续期':'AList 密码');
   if(j.auto){ if(!window._autoFilled){ window._autoFilled=true;
       autoEnabled=!!j.auto.enabled; autoMode=j.auto.mode||'interval';
       autoHours.value=String(j.auto.interval_hours||6);
