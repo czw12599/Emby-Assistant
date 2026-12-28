@@ -609,9 +609,17 @@ def proxy_test(body: SettingsIn):
             "proxy_url": url, "message": msg}
 
 
+def _persist_dirs(raw) -> list:
+    dirs = [str(d).strip() for d in (raw or []) if str(d).strip()]
+    if dirs and dirs != _cfg.get("dirs"):
+        _cfg["dirs"] = dirs
+        _save_cfg()
+    return dirs
+
+
 @router.post("/api/scrape/scan")
 def scan(body: RunIn):
-    dirs = [str(d).strip() for d in body.dirs if str(d).strip()] \
+    dirs = _persist_dirs(body.dirs) \
         or list(_cfg.get("dirs") or _DEFAULT_DIRS)
     items = scan_dirs(dirs)
     stats = _stats_of(items, _state["results"])
@@ -626,7 +634,7 @@ def scan(body: RunIn):
 def run(body: RunIn):
     if _state["running"]:
         return {"ok": False, "message": "刮削正在进行中"}
-    dirs = [str(d).strip() for d in body.dirs if str(d).strip()] or None
+    dirs = _persist_dirs(body.dirs) or None
     threading.Thread(target=run_scrape,
                      kwargs={"only_missing": body.only_missing,
                              "dirs": dirs}, daemon=True).start()
@@ -799,7 +807,7 @@ __SIDEBAR__
 <div class="card">
 <div class="card-head"><div class="ic">▶️</div><h2>手动刮削</h2>
 <span class="desc">程序自动分类：番号走 Metatube，片名走 TMDB</span></div>
-<label>STRM 目录（可添加多个）</label>
+<label>STRM 目录（可添加多个，填容器内路径，改完自动保存）</label>
 <div id="dirList"></div>
 <button class="ghost" onclick="addDir('')">＋ 添加目录</button>
 <div class="switches">
@@ -836,8 +844,12 @@ function renderSw(){swAuto.className='sw'+(S.autoScrape?' on':'');
 swNfo.className='sw'+(S.makeNfo?' on':'');swSkip.className='sw'+(S.skipExisting?' on':'')}
 function toggleSw(k){S[k]=!S[k];renderSw()}
 function addDir(v){const d=document.createElement('div');d.className='dir-row';
-d.innerHTML='<input type="text" class="dir-input" placeholder="例如 /strm/电影"><button class="ghost" onclick="this.parentNode.remove()">删除</button>';
-d.querySelector('input').value=v||'';dirList.appendChild(d)}
+d.innerHTML='<input type="text" class="dir-input" placeholder="例如 /115网盘"><button class="ghost">删除</button>';
+const inp=d.querySelector('input');inp.value=v||'';
+inp.addEventListener('blur',autoSaveDirs);
+inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();inp.blur()}});
+d.querySelector('button').onclick=()=>{d.remove();autoSaveDirs()};
+dirList.appendChild(d)}
 function dirs(){return [...document.querySelectorAll('.dir-input')].map(i=>i.value.trim()).filter(Boolean)}
 function payload(){return {tmdb_key:tmdbKey.value.trim(),proxy_ip:proxyIp.value.trim(),
 auto_scrape:S.autoScrape,make_nfo:S.makeNfo,skip_existing:S.skipExisting,dirs:dirs()}}
@@ -849,6 +861,16 @@ if(s.proxy_url)proxyMsg.textContent='当前代理：'+s.proxy_url;
 dirList.innerHTML='';(s.dirs&&s.dirs.length?s.dirs:['/strm']).forEach(addDir);
 if(j.metatube&&!j.metatube.running){mtState.className='mt-bad';
 mtState.textContent='⚠️ 内置引擎未运行（刮番号时自动拉起）'}}
+let autoSaveTimer=null,autoSaveResolve=null;
+function autoSaveDirs(){clearTimeout(autoSaveTimer);
+if(autoSaveResolve)autoSaveResolve();
+return new Promise(res=>{autoSaveResolve=res;
+autoSaveTimer=setTimeout(async()=>{try{
+const j=await (await fetch('/api/scrape/settings',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())})).json();
+runMsg.textContent='目录已保存';setMsg.textContent=j.message||'设置已保存';
+}catch(e){runMsg.textContent='目录保存失败，请点保存设置重试'}
+autoSaveResolve=null;res()},150)})}
 async function saveSettings(){setMsg.textContent='保存中…';
 const j=await (await fetch('/api/scrape/settings',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())})).json();
@@ -857,14 +879,14 @@ async function testProxy(){proxyMsg.textContent='探测中，挨个试常用端�
 const j=await (await fetch('/api/scrape/proxy-test',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())})).json();
 proxyMsg.textContent=j.message}
-async function scanDirs(){runMsg.textContent='扫描中…';
+async function scanDirs(){await autoSaveDirs();runMsg.textContent='扫描中…';
 const j=await (await fetch('/api/scrape/scan',{method:'POST',
 headers:{'Content-Type':'application/json'},
 body:JSON.stringify({only_missing:false,dirs:dirs()})})).json();
 renderStats(j.stats);runMsg.textContent=j.message||'扫描完成'}
 function renderStats(st){if(!st)return;stTotal.textContent=st.total;stHas.textContent=st.has_poster;
 stPending.textContent=st.pending;stFailed.textContent=st.failed}
-async function runScrape(onlyMissing){btnRun.disabled=true;btnMissing.disabled=true;
+async function runScrape(onlyMissing){await autoSaveDirs();btnRun.disabled=true;btnMissing.disabled=true;
 runMsg.textContent='刮削中…';
 await fetch('/api/scrape/run',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({only_missing:onlyMissing,dirs:dirs()})});poll()}
