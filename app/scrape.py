@@ -717,7 +717,8 @@ def scrape_page():
             .replace("__THEME_CSS__", THEME_CSS + SHELL_CSS)
             .replace("__TOPBAR__", topbar_html("🎬", update=True))
             .replace("__SIDEBAR__", sidebar_html("scrape"))
-            .replace("__THEME_JS__", THEME_JS))
+            .replace("__THEME_JS__", THEME_JS)
+            .replace("__APP_VERSION__", APP_VERSION))
 
 
 SCRAPE_PAGE = r"""<!DOCTYPE html>
