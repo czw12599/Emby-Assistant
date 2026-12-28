@@ -10,6 +10,8 @@ services:
     ports:
       # 面板端口：磁力转存和 115-STRM 都在这个端口，标签页切换
       - "7280:7280"
+      # Emby 联动端口：Emby 的 Metatube 插件服务器填 http://NAS的IP:7281/
+      - "7281:7281"
     environment:
       # 容器内监听端口，与上面映射保持一致
       PORT: "7280"
@@ -26,6 +28,6 @@ services:
       # 迅雷登录态和转存记录，沿用旧项目目录，切换不丢登录
       - /path/to/magnet-115-strm/data:/data
       # STRM 输出目录，Emby 媒体库指向这里。
-      # 封面刮削也写这个目录（poster.jpg / movie.nfo），必须可写；
+      # 封面刮削也写这个目录（文件名-poster.jpg / 文件名.nfo），必须可写；
       # 面板里填的 STRM 目录是容器内路径（如 /strm/电影）。
       - /path/to/strm:/strm

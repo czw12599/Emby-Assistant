@@ -14,7 +14,11 @@
   只对 TMDB 域名生效，解析失败回退系统 DNS；URL 不变，TLS SNI/证书
   校验仍按原域名。Metatube 子进程是 Go 二进制不受此影响，靠容器
   DNS（compose 里 dns 指向旁路由）或代理出网。
-- 封面存 STRM 同目录 poster.jpg，可选生成 movie.nfo / tvshow.nfo。
+- 封面逐部存「文件名-poster.jpg」、简介「文件名.nfo」（Emby 按文件名
+  识别，一个目录多部片不互相覆盖）；电视剧写 poster.jpg + tvshow.nfo。
+- 内置引擎另开对外端口（默认 7281）代理转发到引擎 18080，Emby 的
+  Metatube 插件服务器填 http://NAS的IP:7281/ 即可联动识别，转发前
+  自动拉起引擎，不用再单独跑 Metatube 容器。
 """
 
 import difflib
@@ -27,6 +31,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -194,6 +199,83 @@ def ensure_metatube():
             return False, "内置引擎启动后退出，请看容器日志"
         time.sleep(0.5)
     return False, "内置引擎启动超时"
+
+
+# ---- Emby 联动：对外端口代理转发到内置引擎 ----
+# Emby 的 Metatube 插件服务器填 http://NAS的IP:7281/，点识别时请求
+# 先到这里，转发前确保引擎已拉起（懒启动对 Emby 透明）。
+METATUBE_PUBLIC_PORT = int(os.getenv("METATUBE_PUBLIC_PORT", "7281"))
+_public_server = None
+
+
+class _MetatubeProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _forward(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        ok, msg = ensure_metatube()
+        if not ok:
+            payload = json.dumps({"error": msg},
+                                 ensure_ascii=False).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in ("host", "connection",
+                                        "content-length")}
+        try:
+            with httpx.Client(timeout=120, trust_env=False) as c:
+                r = c.request(self.command, _mt_base() + self.path,
+                              headers=headers, content=body)
+        except Exception as exc:
+            payload = json.dumps({"error": f"引擎请求失败：{exc}"},
+                                 ensure_ascii=False).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
+        self.send_response(r.status_code)
+        for k, v in r.headers.items():
+            if k.lower() in ("transfer-encoding", "connection",
+                             "content-length", "content-encoding"):
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(r.content)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(r.content)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = _forward
+
+
+def start_metatube_proxy():
+    """启动 Emby 联动代理端口（幂等）。返回 (可用, 说明)。"""
+    global _public_server
+    if not METATUBE_PUBLIC_PORT:
+        return False, "Emby 联动端口已禁用（METATUBE_PUBLIC_PORT=0）"
+    if _public_server is not None:
+        return True, f"Emby 联动端口 {METATUBE_PUBLIC_PORT} 已开放"
+    try:
+        _public_server = ThreadingHTTPServer(
+            ("0.0.0.0", METATUBE_PUBLIC_PORT), _MetatubeProxyHandler)
+    except OSError as exc:
+        return False, f"Emby 联动端口 {METATUBE_PUBLIC_PORT} 启动失败：{exc}"
+    threading.Thread(target=_public_server.serve_forever,
+                     daemon=True).start()
+    print(f"[scrape] Emby 联动代理已监听 {METATUBE_PUBLIC_PORT} -> "
+          f"内置引擎 {METATUBE_PORT}", flush=True)
+    return True, f"Emby 联动端口 {METATUBE_PUBLIC_PORT} 已开放"
 
 
 def _normalize_proxy_input(raw: str):
@@ -454,19 +536,50 @@ def _safe_exists(p: Path) -> bool:
         return False
 
 
-def _poster_of(media: Path):
-    # 封面统一存同目录 poster.jpg（Emby 可识别），不拼超长文件名
-    for n in POSTER_NAMES:
-        p = media.parent / n
-        if _safe_exists(p):
-            return p
+def _trunc_stem(media: Path, suffix: str) -> str:
+    """文件名截断到 stem+suffix 不超过 240 字节（防超长文件名报错）。"""
+    stem = media.stem
+    budget = 240 - len(suffix.encode("utf-8"))
+    raw = stem.encode("utf-8", "ignore")
+    if len(raw) > budget:
+        stem = raw[:budget].decode("utf-8", "ignore")
+    return stem
+
+
+def _poster_path(media: Path) -> Path:
+    return media.parent / (_trunc_stem(media, "-poster.jpg")
+                           + "-poster.jpg")
+
+
+def _nfo_path(media: Path) -> Path:
+    return media.parent / (_trunc_stem(media, ".nfo") + ".nfo")
+
+
+def _poster_of(media: Path, generic_ok: bool = True):
+    # 逐部命名优先：文件名-poster.jpg / 文件名.jpg / 文件名-thumb.jpg
     for suf in ("-poster.jpg", ".jpg", "-thumb.jpg"):
-        name = media.stem + suf
-        if len(name.encode("utf-8", "ignore")) > 240:
-            continue
-        p = media.parent / name
+        p = media.parent / (_trunc_stem(media, suf) + suf)
         if _safe_exists(p):
             return p
+    # 通用名 poster.jpg 只在一目录一部（或电视剧集目录）时算这部的封面，
+    # 多片目录里通用名是别部的，不能让整目录都误判已有封面
+    if generic_ok:
+        for n in POSTER_NAMES:
+            p = media.parent / n
+            if _safe_exists(p):
+                return p
+    return None
+
+
+def _nfo_of(media: Path, generic_ok: bool = True):
+    p = _nfo_path(media)
+    if _safe_exists(p):
+        return p
+    if generic_ok:
+        for n in ("movie.nfo", "tvshow.nfo"):
+            p = media.parent / n
+            if _safe_exists(p):
+                return p
     return None
 
 
@@ -486,14 +599,24 @@ def scan_dirs(dirs):
         except OSError as exc:
             _log(f"扫描目录失败 {d}：{exc}")
             continue
+        media_files = []
         for p in found:
             try:
                 if p.is_file() and p.suffix.lower() in MEDIA_EXTS:
-                    items.append({"path": str(p), "name": p.name,
-                                  "has_poster": _poster_of(p) is not None})
+                    media_files.append(p)
             except OSError as exc:
                 _log(f"跳过无法访问的文件 {p.name}：{exc}")
                 continue
+        parent_count = {}
+        for p in media_files:
+            parent_count[p.parent] = parent_count.get(p.parent, 0) + 1
+        for p in media_files:
+            # 电视剧集目录的通用 poster.jpg/tvshow.nfo 是整剧共用的，算有
+            generic_ok = parent_count[p.parent] == 1 \
+                or bool(_EPISODE_MARK.search(p.name))
+            items.append({"path": str(p), "name": p.name,
+                          "has_poster": _poster_of(p, generic_ok) is not None,
+                          "has_nfo": _nfo_of(p, generic_ok) is not None})
     return items
 
 
@@ -775,7 +898,7 @@ def _mt_detail(provider, mid):
     }
 
 
-def _download_poster(url, dest_dir, info=None) -> bool:
+def _download_poster(url, dest, info=None) -> bool:
     if not url:
         return False
     urls = [url]
@@ -800,7 +923,7 @@ def _download_poster(url, dest_dir, info=None) -> bool:
                 with _http_client(timeout=30) as c:
                     r = c.get(u, headers=headers)
             if r.status_code == 200 and len(r.content) > 1024:
-                (dest_dir / "poster.jpg").write_bytes(r.content)
+                dest.write_bytes(r.content)
                 return True
         except Exception:
             continue
@@ -826,12 +949,16 @@ def _write_nfo(media, info) -> None:
     for a in info.get("actors") or []:
         parts.append(f"  <actor><name>{xml_escape(str(a))}</name></actor>")
     parts.append(f"</{root}>")
-    name = "tvshow.nfo" if is_tv else "movie.nfo"
-    (media.parent / name).write_text("\n".join(parts), encoding="utf-8")
+    # 电视剧写 tvshow.nfo（整剧一份）；电影/番号逐部写「文件名.nfo」
+    dest = media.parent / "tvshow.nfo" if is_tv else _nfo_path(media)
+    dest.write_text("\n".join(parts), encoding="utf-8")
 
 
 def _apply_result(media, info):
-    got = _download_poster(info.get("poster_url", ""), media.parent, info)
+    # 电视剧封面整剧一份 poster.jpg；电影/番号逐部「文件名-poster.jpg」
+    dest = media.parent / "poster.jpg" \
+        if info.get("media_type") == "tv" else _poster_path(media)
+    got = _download_poster(info.get("poster_url", ""), dest, info)
     if _cfg.get("make_nfo"):
         try:
             _write_nfo(media, info)
@@ -1067,8 +1194,11 @@ def run_scrape(only_missing=False, dirs=None, retry_failed=False) -> None:
                     skip += 1
                     _log(f"{it['name']} → 同剧《{show_title}》已刮，跳过")
                 continue
-            if it["has_poster"] and (_cfg.get("skip_existing")
-                                     or only_missing or show_key):
+            needs_nfo = bool(_cfg.get("make_nfo")) \
+                and not it.get("has_nfo")
+            if it["has_poster"] and not (only_missing and needs_nfo) \
+                    and (_cfg.get("skip_existing")
+                         or only_missing or show_key):
                 # 已有封面的剧整剧跳过，后续集不再逐集判断
                 if show_key:
                     tv_done[show_key] = {"dir": str(media.parent),
@@ -1094,7 +1224,7 @@ def run_scrape(only_missing=False, dirs=None, retry_failed=False) -> None:
                 ok += 1
                 _clear_failed(it["path"])
                 _log(f"{it['name']} → {res['source']} 匹配成功，"
-                     "poster.jpg 已保存")
+                     "封面已保存")
             elif res["status"] == "multi":
                 _record_failed(it["path"], res.get("message", "多个结果待确认"))
                 _log(f"{it['name']} → 多个结果待确认")
@@ -1172,9 +1302,13 @@ def _public_settings():
 @router.get("/api/scrape/settings")
 def get_settings():
     running = _mt_alive()
+    proxy_ok, proxy_msg = start_metatube_proxy()
     return {"ok": True, "settings": _public_settings(),
             "metatube": {"running": running,
-                         "message": "内置引擎运行中" if running else ""}}
+                         "public_port": METATUBE_PUBLIC_PORT,
+                         "proxy_ok": proxy_ok,
+                         "message": ("内置引擎运行中" if running else ""),
+                         "proxy_message": proxy_msg}}
 
 
 @router.post("/api/scrape/settings")
@@ -1444,7 +1578,7 @@ __SIDEBAR__
 <div class="inline"><input type="password" id="tmdbKey" placeholder="填入 TMDB API Key">
 <button onclick="saveSettings()">💾 保存</button></div></div>
 <div><label>Metatube 番号刮削（已内置）</label>
-<div class="mt-ok" id="mtState">✅ 内置引擎运行中</div></div>
+<div class="mt-ok" id="mtState">✅ 内置引擎运行中 · Emby 联动：插件服务器填 http://NAS的IP:7281/</div></div>
 <div><label>代理地址（填旁路由 IP，自动探测端口）</label>
 <div class="inline"><input type="text" id="proxyIp" placeholder="例如 192.168.110.3">
 <button class="ghost" onclick="testProxy()">测试连接</button></div></div>
@@ -1524,8 +1658,14 @@ sourceMode.value=s.source_mode||'tmdb_first';
 doubanCookie.placeholder=s.has_douban_cookie?'已保存，留空不改':'不填也能刮，抓多了可能被限';
 if(s.proxy_url)proxyMsg.textContent='当前代理：'+s.proxy_url;
 dirList.innerHTML='';(s.dirs&&s.dirs.length?s.dirs:['/strm']).forEach(addDir);scanDirs(true);
-if(j.metatube&&!j.metatube.running){mtState.className='mt-bad';
-mtState.textContent='⚠️ 内置引擎未运行（刮番号时自动拉起）'}}
+if(j.metatube){const port=j.metatube.public_port||7281;
+const link='Emby 联动：Metatube 插件服务器填 http://NAS的IP:'+port+'/';
+if(!j.metatube.proxy_ok){mtState.className='mt-bad';
+mtState.textContent='⚠️ '+j.metatube.proxy_message}
+else if(!j.metatube.running){mtState.className='mt-ok';
+mtState.textContent='✅ 内置引擎待命（刮番号/Emby 识别时自动拉起）· '+link}
+else{mtState.className='mt-ok';
+mtState.textContent='✅ 内置引擎运行中 · '+link}}}
 let autoSaveTimer=null,autoSaveResolve=null;
 function autoSaveDirs(){clearTimeout(autoSaveTimer);
 if(autoSaveResolve)autoSaveResolve();
