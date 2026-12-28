@@ -9,6 +9,11 @@
   cover_url/big_cover_url/summary/actors/genres/director/maker/score。
 - 代理：用户填旁路由 IP，自动探测常用端口；探测到的代理给 TMDB 请求
   和 Metatube 子进程（HTTP_PROXY/HTTPS_PROXY）共用。
+- 直连时 TMDB 域名走内置 DoH 解析（阿里/腾讯公共 DoH）：国内普通 DNS
+  常把 api.themoviedb.org 解析成污染 IP 导致超时，域名本身直连可达。
+  只对 TMDB 域名生效，解析失败回退系统 DNS；URL 不变，TLS SNI/证书
+  校验仍按原域名。Metatube 子进程是 Go 二进制不受此影响，靠容器
+  DNS（compose 里 dns 指向旁路由）或代理出网。
 - 封面存 STRM 同目录 poster.jpg，可选生成 movie.nfo / tvshow.nfo。
 """
 
@@ -174,6 +179,66 @@ def detect_proxy(raw: str):
             return url, f"代理可用：{url}"
     return "", (f"在 {host} 上没探测到可用代理端口（试过 {ports}），"
                 "请确认 NaiLink 已开启局域网代理")
+
+
+# ---- 内置 DoH 解析：绕开 TMDB 域名 DNS 污染 ----
+_DOH_HOSTS = {"api.themoviedb.org", "image.tmdb.org",
+              "www.themoviedb.org", "api.tmdb.org"}
+_DOH_ENDPOINTS = ["https://dns.alidns.com/dns-query",
+                  "https://doh.pub/dns-query"]
+_doh_cache = {}          # host -> (过期时间戳, [ip, ...])
+_doh_lock = threading.Lock()
+_orig_getaddrinfo = socket.getaddrinfo
+_doh_installed = False
+
+
+def _doh_resolve(host: str):
+    """经公共 DoH 查 A 记录，返回 IP 列表；失败返回 []。带 TTL 缓存。"""
+    now = time.time()
+    with _doh_lock:
+        hit = _doh_cache.get(host)
+        if hit and hit[0] > now:
+            return list(hit[1])
+    ips, ttl = [], 600
+    for ep in _DOH_ENDPOINTS:
+        try:
+            with httpx.Client(timeout=5, trust_env=False) as c:
+                r = c.get(ep, params={"name": host, "type": "A",
+                                      "ct": "application/dns-json"},
+                          headers={"Accept": "application/dns-json"})
+                r.raise_for_status()
+                for ans in r.json().get("Answer", []):
+                    if ans.get("type") == 1 and ans.get("data"):
+                        ips.append(ans["data"])
+                        ttl = min(ttl, int(ans.get("TTL") or 600))
+            if ips:
+                break
+        except Exception:
+            continue
+    if ips:
+        with _doh_lock:
+            _doh_cache[host] = (now + max(60, min(ttl, 3600)), ips)
+    return ips
+
+
+def _doh_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if isinstance(host, str) and host.lower() in _DOH_HOSTS \
+            and family in (0, socket.AF_INET, socket.AF_UNSPEC):
+        ips = _doh_resolve(host.lower())
+        if ips:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     (ip, port)) for ip in ips]
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+def _install_doh() -> None:
+    global _doh_installed
+    if not _doh_installed:
+        socket.getaddrinfo = _doh_getaddrinfo
+        _doh_installed = True
+
+
+_install_doh()
 
 
 def _http_client(timeout: float = 20) -> httpx.Client:
@@ -408,13 +473,18 @@ def _mt_detail(provider, mid):
     }
 
 
-def _download_poster(url, dest_dir) -> bool:
+def _download_poster(url, dest_dir, info=None) -> bool:
     if not url:
         return False
     urls = [url]
-    if "image.tmdb" not in url:
-        urls.insert(0, _mt_base() + "/v1/images/primary?url="
-                    + urllib.parse.quote(url, safe=""))
+    # 番号封面优先走内置引擎图片接口（裁剪/防盗链），路径必须带
+    # provider/id：/v1/images/primary/{provider}/{id}?url=...
+    if info and info.get("source") == "Metatube" \
+            and info.get("provider") and info.get("id"):
+        urls.insert(0, _mt_base() + "/v1/images/primary/"
+                    + urllib.parse.quote(str(info["provider"]), safe="")
+                    + "/" + urllib.parse.quote(str(info["id"]), safe="")
+                    + "?url=" + urllib.parse.quote(url, safe=""))
     for u in urls:
         try:
             if u.startswith(_mt_base()):
@@ -455,7 +525,7 @@ def _write_nfo(media, info) -> None:
 
 
 def _apply_result(media, info):
-    got = _download_poster(info.get("poster_url", ""), media.parent)
+    got = _download_poster(info.get("poster_url", ""), media.parent, info)
     if _cfg.get("make_nfo"):
         try:
             _write_nfo(media, info)
