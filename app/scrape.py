@@ -46,6 +46,8 @@ _cfg = {
     "auto_scrape": True,
     "make_nfo": True,
     "skip_existing": True,
+    "source_mode": "tmdb_first",
+    "douban_cookie": "",
     "dirs": list(_DEFAULT_DIRS),
 }
 try:
@@ -72,7 +74,7 @@ def _save_cfg() -> None:
         pass
 
 
-_state = {"running": False, "log": [], "results": [],
+_state = {"running": False, "log": [], "results": [], "dir_stats": [],
           "stats": {"total": 0, "has_poster": 0, "pending": 0, "failed": 0}}
 _lock = threading.Lock()
 
@@ -397,6 +399,18 @@ def scan_dirs(dirs):
     return items
 
 
+def _dir_stats(dirs, results=None):
+    out = []
+    for d in dirs:
+        items = scan_dirs([d])
+        st = _stats_of(items, results or [])
+        out.append({"dir": d, "total": st["total"],
+                    "has_poster": st["has_poster"],
+                    "pending": st["pending"],
+                    "missing": not Path(d).is_dir()})
+    return out
+
+
 def _stats_of(items, results):
     return {"total": len(items),
             "has_poster": sum(1 for i in items if i["has_poster"]),
@@ -478,6 +492,103 @@ def _tmdb_detail(media_type, tmdb_id):
     }
 
 
+
+# ---- 豆瓣数据源：国内直连，无官方 API，走搜索建议接口+条目页 ----
+# 反爬：请求间隔限速 + 结果缓存；海报图床防盗链，下载必须带 Referer。
+_DOUBAN_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0 Safari/537.36")
+_douban_lock = threading.Lock()
+_douban_last = [0.0]
+_douban_cache = {}          # key -> (过期时间戳, 数据)
+
+
+def _douban_get(url, params=None):
+    with _douban_lock:
+        wait = 1.2 - (time.time() - _douban_last[0])
+        if wait > 0:
+            time.sleep(wait)
+        _douban_last[0] = time.time()
+    headers = {"User-Agent": _DOUBAN_UA,
+               "Referer": "https://movie.douban.com/"}
+    cookie = (_cfg.get("douban_cookie") or "").strip()
+    if cookie:
+        headers["Cookie"] = cookie
+    proxy = _cfg.get("proxy_url") or None
+    with httpx.Client(proxy=proxy, timeout=20, follow_redirects=True,
+                      trust_env=False, headers=headers) as c:
+        r = c.get(url, params=params)
+    if r.status_code in (403, 429):
+        raise RuntimeError("豆瓣请求被限流（%d），请稍后再试或填豆瓣 Cookie"
+                           % r.status_code)
+    r.raise_for_status()
+    return r
+
+
+def _douban_search(title, year, is_tv):
+    cache_key = ("search", title, year)
+    hit = _douban_cache.get(cache_key)
+    if hit and hit[0] > time.time():
+        return list(hit[1])
+    r = _douban_get("https://movie.douban.com/j/subject_suggest",
+                    params={"q": title})
+    out = []
+    for it in r.json() or []:
+        if it.get("type") not in ("movie", "tv"):
+            continue
+        y = it.get("year")
+        out.append({
+            "source": "豆瓣", "media_type": it.get("type") or "movie",
+            "id": str(it.get("id", "")),
+            "title": it.get("title") or title,
+            "year": int(y) if str(y).isdigit() else None,
+            "score": "", "overview": "",
+            "poster_url": it.get("img") or "",
+        })
+        if len(out) >= 5:
+            break
+    out.sort(key=lambda x: (x["year"] != year if year else False,
+                            x["media_type"] != ("tv" if is_tv else "movie")))
+    _douban_cache[cache_key] = (time.time() + 3600, list(out))
+    return out
+
+
+def _douban_detail(douban_id):
+    cache_key = ("detail", str(douban_id))
+    hit = _douban_cache.get(cache_key)
+    if hit and hit[0] > time.time():
+        return dict(hit[1])
+    r = _douban_get(f"https://movie.douban.com/subject/{douban_id}/")
+    html = r.text
+    def grab(pat, default=""):
+        m = re.search(pat, html, re.S)
+        return re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else default
+    title = grab(r'<span property="v:itemreviewed">(.*?)</span>')
+    year = grab(r'<span class="year">\((\d{4})\)</span>')
+    score = grab(r'<strong class="ll rating_num" property="v:average">'
+                 r'([\d.]+)</strong>')
+    overview = grab(r'<span property="v:summary"[^>]*>(.*?)</span>')
+    overview = re.sub(r"\s+", " ", overview).strip()
+    poster = grab(r'<img src="(https://img\d+\.doubanio\.com/[^"]+)"'
+                  r'[^>]*title="点击看更多海报"')
+    if not poster:
+        poster = grab(r'id="mainpic".*?<img src="([^"]+)"')
+    # 海报换大图
+    poster = re.sub(r"/view/photo/s_ratio_poster/", "/view/photo/l_ratio_poster/",
+                    poster)
+    genres = re.findall(r'<span property="v:genre">(.*?)</span>', html)
+    actors = re.findall(r'<a href="/celebrity/\d+/" rel="v:starring">'
+                        r'(.*?)</a>', html)[:10]
+    info = {
+        "source": "豆瓣", "media_type": "movie", "id": str(douban_id),
+        "title": title, "year": int(year) if year.isdigit() else None,
+        "score": score, "overview": overview,
+        "genres": genres, "actors": actors, "poster_url": poster,
+    }
+    _douban_cache[cache_key] = (time.time() + 86400, dict(info))
+    return info
+
+
 def _mt_search(number):
     ok, msg = ensure_metatube()
     if not ok:
@@ -544,8 +655,12 @@ def _download_poster(url, dest_dir, info=None) -> bool:
                 with httpx.Client(timeout=30) as c:
                     r = c.get(u)
             else:
+                headers = {}
+                if "doubanio.com" in u:
+                    headers = {"User-Agent": _DOUBAN_UA,
+                               "Referer": "https://movie.douban.com/"}
                 with _http_client(timeout=30) as c:
-                    r = c.get(u)
+                    r = c.get(u, headers=headers)
             if r.status_code == 200 and len(r.content) > 1024:
                 (dest_dir / "poster.jpg").write_bytes(r.content)
                 return True
@@ -608,6 +723,9 @@ def scrape_one(path, query="", pick=None):
         if pick:
             if pick.get("source") == "Metatube":
                 info = _mt_detail(pick["provider"], pick["id"])
+            elif pick.get("source") == "豆瓣":
+                info = _douban_detail(pick["id"])
+                info["media_type"] = pick.get("media_type", "movie")
             else:
                 info = _tmdb_detail(pick.get("media_type", "movie"),
                                     pick["id"])
@@ -627,17 +745,40 @@ def scrape_one(path, query="", pick=None):
             title = re.sub(r"(19|20)\d{2}", "", query).strip() or query
         if not title:
             return _fail(media, media.stem, "", "识别不出片名，请手动搜索")
-        cands = _tmdb_search(title, year, is_tv)
-        if not cands:
-            return _fail(media, title, "TMDB", f"TMDB 没查到《{title}》")
-        top = cands[0]
-        if len(cands) > 1 and not (year and top.get("year") == year) \
-                and not query:
-            return {"path": path, "name": media.name, "status": "multi",
-                    "title": title, "source": "TMDB", "score": "",
-                    "message": "多个结果待确认", "candidates": cands}
-        info = _tmdb_detail(top["media_type"], top["id"])
-        return _apply_result(media, info)
+        mode = _cfg.get("source_mode") or "tmdb_first"
+        order = {"tmdb_first": ["TMDB", "豆瓣"],
+                 "douban_first": ["豆瓣", "TMDB"],
+                 "tmdb_only": ["TMDB"], "douban_only": ["豆瓣"]}.get(
+                     mode, ["TMDB", "豆瓣"])
+        errors = []
+        for src in order:
+            try:
+                cands = (_tmdb_search(title, year, is_tv)
+                         if src == "TMDB"
+                         else _douban_search(title, year, is_tv))
+            except Exception as exc:
+                errors.append(f"{src}：{exc}")
+                continue
+            if not cands:
+                errors.append(f"{src} 没查到《{title}》")
+                continue
+            top = cands[0]
+            if len(cands) > 1 and not (year and top.get("year") == year) \
+                    and not query:
+                return {"path": path, "name": media.name, "status": "multi",
+                        "title": title, "source": src, "score": "",
+                        "message": "多个结果待确认", "candidates": cands}
+            if src == "TMDB":
+                info = _tmdb_detail(top["media_type"], top["id"])
+            else:
+                info = _douban_detail(top["id"])
+                info["media_type"] = top.get("media_type", "movie")
+                if not info.get("poster_url"):
+                    info["poster_url"] = top.get("poster_url", "")
+                if not info.get("title"):
+                    info["title"] = top.get("title", title)
+            return _apply_result(media, info)
+        return _fail(media, title, order[0], "；".join(errors))
     except httpx.HTTPError as exc:
         return _fail(media, media.stem, "",
                      f"网络请求失败（检查代理设置）：{exc}")
@@ -673,9 +814,14 @@ def run_scrape(only_missing=False, dirs=None) -> None:
             else:
                 fail += 1
                 _log(f"{it['name']} → {res.get('message', '识别失败')}")
+        ds = _dir_stats(use_dirs, _state["results"])
         with _lock:
             _state["stats"] = _stats_of(scan_dirs(use_dirs),
                                         _state["results"])
+            merged = {x["dir"]: x for x in _state["dir_stats"]}
+            for x in ds:
+                merged[x["dir"]] = x
+            _state["dir_stats"] = list(merged.values())
         _log(f"完成：成功 {ok}，失败 {fail}，跳过 {skip}")
     finally:
         with _lock:
@@ -695,12 +841,15 @@ class SettingsIn(BaseModel):
     auto_scrape: bool = True
     make_nfo: bool = True
     skip_existing: bool = True
+    source_mode: str = "tmdb_first"
+    douban_cookie: str = ""
     dirs: list = []
 
 
 class RunIn(BaseModel):
     only_missing: bool = False
     dirs: list = []
+    save_dirs: bool = True
 
 
 class ItemIn(BaseModel):
@@ -718,6 +867,8 @@ def _public_settings():
             "auto_scrape": bool(_cfg.get("auto_scrape")),
             "make_nfo": bool(_cfg.get("make_nfo")),
             "skip_existing": bool(_cfg.get("skip_existing")),
+            "source_mode": _cfg.get("source_mode") or "tmdb_first",
+            "has_douban_cookie": bool(_cfg.get("douban_cookie")),
             "dirs": list(_cfg.get("dirs") or _DEFAULT_DIRS)}
 
 
@@ -738,6 +889,12 @@ def save_settings(body: SettingsIn):
     _cfg["auto_scrape"] = body.auto_scrape
     _cfg["make_nfo"] = body.make_nfo
     _cfg["skip_existing"] = body.skip_existing
+    if body.source_mode in ("tmdb_first", "douban_first",
+                            "tmdb_only", "douban_only"):
+        _cfg["source_mode"] = body.source_mode
+    cookie = body.douban_cookie.strip()
+    if cookie and not cookie.startswith("•"):
+        _cfg["douban_cookie"] = cookie
     dirs = [str(d).strip() for d in body.dirs if str(d).strip()]
     if dirs:
         _cfg["dirs"] = dirs
@@ -766,14 +923,27 @@ def _persist_dirs(raw) -> list:
 
 @router.post("/api/scrape/scan")
 def scan(body: RunIn):
-    dirs = _persist_dirs(body.dirs) \
-        or list(_cfg.get("dirs") or _DEFAULT_DIRS)
-    items = scan_dirs(dirs)
-    stats = _stats_of(items, _state["results"])
+    if body.save_dirs:
+        dirs = _persist_dirs(body.dirs) \
+            or list(_cfg.get("dirs") or _DEFAULT_DIRS)
+    else:
+        dirs = [str(d).strip() for d in body.dirs if str(d).strip()] \
+            or list(_cfg.get("dirs") or _DEFAULT_DIRS)
+    ds = _dir_stats(dirs, _state["results"])
+    stats = {"total": sum(x["total"] for x in ds),
+             "has_poster": sum(x["has_poster"] for x in ds),
+             "pending": sum(x["pending"] for x in ds),
+             "failed": sum(1 for r in _state["results"]
+                           if r.get("status") == "failed")}
     with _lock:
         _state["stats"] = stats
-    missing = [d for d in dirs if not Path(d).is_dir()]
-    return {"ok": True, "stats": stats, "missing_dirs": missing,
+        merged = {x["dir"]: x for x in _state["dir_stats"]}
+        for x in ds:
+            merged[x["dir"]] = x
+        _state["dir_stats"] = list(merged.values())
+    missing = [x["dir"] for x in ds if x["missing"]]
+    return {"ok": True, "stats": stats, "dir_stats": ds,
+            "missing_dirs": missing,
             "message": (f"目录不存在或未挂载：{missing}" if missing else "")}
 
 
@@ -781,7 +951,10 @@ def scan(body: RunIn):
 def run(body: RunIn):
     if _state["running"]:
         return {"ok": False, "message": "刮削正在进行中"}
-    dirs = _persist_dirs(body.dirs) or None
+    if body.save_dirs:
+        dirs = _persist_dirs(body.dirs) or None
+    else:
+        dirs = [str(d).strip() for d in body.dirs if str(d).strip()] or None
     threading.Thread(target=run_scrape,
                      kwargs={"only_missing": body.only_missing,
                              "dirs": dirs}, daemon=True).start()
@@ -794,6 +967,7 @@ def status():
         return {"ok": True, "running": _state["running"],
                 "log": list(_state["log"]),
                 "results": list(_state["results"]),
+                "dir_stats": list(_state["dir_stats"]),
                 "stats": dict(_state["stats"])}
 
 
@@ -868,8 +1042,9 @@ justify-content:center;font-size:17px;background:#eff6ff}
 .card-head .desc{margin-left:auto;font-size:12.5px;color:var(--muted)}
 .desc2{color:var(--muted);font-size:13px;margin-bottom:8px}
 label{display:block;font-size:13.5px;font-weight:600;color:#334155;margin:14px 0 7px}
-input[type="text"],input[type="password"]{width:100%;padding:12px 14px;font-size:15px;
-border:1.5px solid #cbd5e1;border-radius:12px;outline:none;background:#f8fafc}
+input[type="text"],input[type="password"],select{width:100%;padding:12px 14px;font-size:15px;
+border:1.5px solid #cbd5e1;border-radius:12px;outline:none;background:#f8fafc;font-family:inherit}
+select:focus{border-color:var(--blue);background:#fff;box-shadow:0 0 0 4px rgba(37,99,235,.14)}
 input:focus{border-color:var(--blue);background:#fff;box-shadow:0 0 0 4px rgba(37,99,235,.14)}
 button{background:linear-gradient(120deg,var(--blue),#0284c7);color:#fff;border:0;border-radius:11px;
 padding:12px 22px;font-size:15px;font-weight:600;cursor:pointer;
@@ -892,7 +1067,14 @@ background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:.15s}
 .sw.on{background:linear-gradient(120deg,#2563eb,#0284c7)}
 .sw.on::after{left:23px}
 .msg{margin-top:12px;font-size:14px;color:#2563eb;min-height:20px;line-height:1.6}
-.dir-row{display:flex;gap:8px;margin-bottom:8px}.dir-row input{flex:1}.dir-row button{flex:none}
+.dir-row{display:flex;gap:8px;margin-bottom:10px;align-items:center;flex-wrap:wrap}
+.dir-row input{flex:1;min-width:160px}.dir-row button{flex:none;padding:11px 16px}
+.dir-stat{font-size:14px;color:#475569;white-space:nowrap}
+.dir-stat b{font-size:16px;font-weight:800}
+.dir-stat .n-total{color:#1d4ed8}.dir-stat .n-pending{color:#ea580c}
+body[data-theme="dark"] .dir-stat{color:#94a3b8}
+body[data-theme="dark"] .dir-stat .n-total{color:#60a5fa}
+body[data-theme="dark"] .dir-stat .n-pending{color:#fb923c}
 .stat{display:flex;gap:14px;margin-top:16px;flex-wrap:wrap}
 .stat div{flex:1;min-width:130px;background:#f8fafc;border:1px solid #e2e8f0;
 border-radius:12px;padding:14px;text-align:center}
@@ -947,6 +1129,17 @@ __SIDEBAR__
 <button class="ghost" onclick="testProxy()">测试连接</button></div></div>
 </div>
 <div class="msg" id="proxyMsg"></div>
+<div class="cols">
+<div><label>电影电视剧数据源</label>
+<select id="sourceMode">
+<option value="tmdb_first">TMDB 优先，豆瓣兜底</option>
+<option value="tmdb_only">只用 TMDB</option>
+<option value="douban_only">只用豆瓣</option>
+<option value="douban_first">豆瓣优先，TMDB 兜底</option>
+</select></div>
+<div><label>豆瓣 Cookie（可选，填了更稳）</label>
+<input type="password" id="doubanCookie" placeholder="不填也能刮，抓多了可能被限"></div>
+</div>
 <div class="switches">
 <div class="switch" onclick="toggleSw('autoScrape')"><div class="sw" id="swAuto"></div>生成 STRM 时自动刮削</div>
 <div class="switch" onclick="toggleSw('makeNfo')"><div class="sw" id="swNfo"></div>同时生成 NFO 简介</div>
@@ -957,20 +1150,11 @@ __SIDEBAR__
 </div>
 <div class="card">
 <div class="card-head"><div class="ic">▶️</div><h2>手动刮削</h2>
-<span class="desc">程序自动分类：番号走 Metatube，片名走 TMDB</span></div>
-<label>STRM 目录（可添加多个，填容器内路径，改完自动保存）</label>
+<span class="desc">填容器内路径，改完自动保存 · 每个网盘单独扫、单独刮</span></div>
 <div id="dirList"></div>
+<div style="display:flex;gap:10px;margin-top:4px">
 <button class="ghost" onclick="addDir('')">＋ 添加目录</button>
-<div class="switches">
-<button id="btnRun" onclick="runScrape(false)">开始刮削</button>
-<button class="ghost" id="btnMissing" onclick="runScrape(true)">只补缺失封面</button>
-<button class="ghost" onclick="scanDirs()">扫描统计</button>
-</div>
-<div class="stat">
-<div><b id="stTotal">-</b><span>目录内影片</span></div>
-<div><b id="stHas">-</b><span>已有封面</span></div>
-<div><b id="stPending">-</b><span>待刮削</span></div>
-<div><b id="stFailed">-</b><span>识别失败</span></div>
+<button class="run-btn" style="margin-left:auto" onclick="runAll()">全部刮削</button>
 </div>
 <div class="msg" id="runMsg"></div>
 </div>
@@ -995,21 +1179,32 @@ function renderSw(){swAuto.className='sw'+(S.autoScrape?' on':'');
 swNfo.className='sw'+(S.makeNfo?' on':'');swSkip.className='sw'+(S.skipExisting?' on':'')}
 function toggleSw(k){S[k]=!S[k];renderSw()}
 function addDir(v){const d=document.createElement('div');d.className='dir-row';
-d.innerHTML='<input type="text" class="dir-input" placeholder="例如 /115网盘"><button class="ghost">删除</button>';
+d.innerHTML='<input type="text" class="dir-input" placeholder="填容器内路径，如 /115网盘">'
++'<span class="dir-stat">影片 <b class="n-total">-</b> · 待刮 <b class="n-pending">-</b></span>'
++'<button class="run-btn btn-scrape">刮削</button>'
++'<button class="ghost run-btn btn-missing">补缺失</button>'
++'<button class="ghost btn-scan">扫描</button>'
++'<button class="ghost btn-del">删除</button>';
 const inp=d.querySelector('input');inp.value=v||'';
 inp.addEventListener('blur',autoSaveDirs);
 inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();inp.blur()}});
-d.querySelector('button').onclick=()=>{d.remove();autoSaveDirs()};
+d.querySelector('.btn-del').onclick=()=>{d.remove();autoSaveDirs()};
+d.querySelector('.btn-scan').onclick=()=>scanOne(d);
+d.querySelector('.btn-scrape').onclick=()=>runOne(d,false);
+d.querySelector('.btn-missing').onclick=()=>runOne(d,true);
 dirList.appendChild(d)}
 function dirs(){return [...document.querySelectorAll('.dir-input')].map(i=>i.value.trim()).filter(Boolean)}
 function payload(){return {tmdb_key:tmdbKey.value.trim(),proxy_ip:proxyIp.value.trim(),
-auto_scrape:S.autoScrape,make_nfo:S.makeNfo,skip_existing:S.skipExisting,dirs:dirs()}}
+auto_scrape:S.autoScrape,make_nfo:S.makeNfo,skip_existing:S.skipExisting,
+source_mode:sourceMode.value,douban_cookie:doubanCookie.value.trim(),dirs:dirs()}}
 async function loadSettings(){const j=await (await fetch('/api/scrape/settings')).json();
 const s=j.settings;S={autoScrape:s.auto_scrape,makeNfo:s.make_nfo,skipExisting:s.skip_existing};
 renderSw();proxyIp.value=s.proxy_ip||'';
 tmdbKey.placeholder=s.has_tmdb_key?('已保存 '+s.tmdb_key_masked+'，留空不改'):'填入 TMDB API Key';
+sourceMode.value=s.source_mode||'tmdb_first';
+doubanCookie.placeholder=s.has_douban_cookie?'已保存，留空不改':'不填也能刮，抓多了可能被限';
 if(s.proxy_url)proxyMsg.textContent='当前代理：'+s.proxy_url;
-dirList.innerHTML='';(s.dirs&&s.dirs.length?s.dirs:['/strm']).forEach(addDir);
+dirList.innerHTML='';(s.dirs&&s.dirs.length?s.dirs:['/strm']).forEach(addDir);scanDirs(true);
 if(j.metatube&&!j.metatube.running){mtState.className='mt-bad';
 mtState.textContent='⚠️ 内置引擎未运行（刮番号时自动拉起）'}}
 let autoSaveTimer=null,autoSaveResolve=null;
@@ -1025,22 +1220,45 @@ autoSaveResolve=null;res()},150)})}
 async function saveSettings(){setMsg.textContent='保存中…';
 const j=await (await fetch('/api/scrape/settings',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())})).json();
-setMsg.textContent=j.message||'已保存';tmdbKey.value='';loadSettings()}
+setMsg.textContent=j.message||'已保存';tmdbKey.value='';doubanCookie.value='';loadSettings()}
 async function testProxy(){proxyMsg.textContent='探测中，挨个试常用端口…';
 const j=await (await fetch('/api/scrape/proxy-test',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())})).json();
 proxyMsg.textContent=j.message}
-async function scanDirs(){await autoSaveDirs();runMsg.textContent='扫描中…';
-const j=await (await fetch('/api/scrape/scan',{method:'POST',
+function renderDirStats(list){if(!list)return;const byDir={};
+list.forEach(x=>byDir[x.dir]=x);
+document.querySelectorAll('.dir-row').forEach(row=>{
+const v=row.querySelector('.dir-input').value.trim();const x=byDir[v];if(!x)return;
+row.querySelector('.n-total').textContent=x.missing?'目录不存在':x.total;
+row.querySelector('.n-pending').textContent=x.missing?'-':x.pending})}
+async function scanDirs(silent){if(!silent){await autoSaveDirs();runMsg.textContent='扫描中…'}
+try{const j=await (await fetch('/api/scrape/scan',{method:'POST',
 headers:{'Content-Type':'application/json'},
 body:JSON.stringify({only_missing:false,dirs:dirs()})})).json();
-renderStats(j.stats);runMsg.textContent=j.message||'扫描完成'}
-function renderStats(st){if(!st)return;stTotal.textContent=st.total;stHas.textContent=st.has_poster;
-stPending.textContent=st.pending;stFailed.textContent=st.failed}
-async function runScrape(onlyMissing){await autoSaveDirs();btnRun.disabled=true;btnMissing.disabled=true;
-runMsg.textContent='刮削中…';
-await fetch('/api/scrape/run',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({only_missing:onlyMissing,dirs:dirs()})});poll()}
+renderDirStats(j.dir_stats);
+if(!silent)runMsg.textContent=j.message||'扫描完成'}catch(e){
+if(!silent)runMsg.textContent='扫描失败'}}
+async function scanOne(row){await autoSaveDirs();
+const v=row.querySelector('.dir-input').value.trim();
+if(!v){runMsg.textContent='先填目录路径';return}
+runMsg.textContent='扫描 '+v+' 中…';
+const j=await (await fetch('/api/scrape/scan',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({only_missing:false,dirs:[v],save_dirs:false})})).json();
+renderDirStats(j.dir_stats);runMsg.textContent=j.message||('扫描完成：'+v)}
+function setRunning(r){document.querySelectorAll('.run-btn').forEach(b=>b.disabled=r)}
+async function startRun(onlyMissing,dirArr,saveDirs,label){
+await autoSaveDirs();setRunning(true);runMsg.textContent=label+'刮削中…';
+const j=await (await fetch('/api/scrape/run',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({only_missing:onlyMissing,dirs:dirArr,save_dirs:saveDirs})})).json();
+if(j&&j.ok===false){runMsg.textContent=j.message||'刮削正在进行中';setRunning(false)}
+poll()}
+function runAll(){startRun(false,dirs(),true,'全部目录')}
+function runOne(row,onlyMissing){
+const v=row.querySelector('.dir-input').value.trim();
+if(!v){runMsg.textContent='先填目录路径';return}
+startRun(onlyMissing,[v],false,v+' ')}
 function tagOf(r){if(r.status==='ok')return '<span class="tag ok">刮削成功</span>';
 if(r.status==='multi')return '<span class="tag warn">多结果待确认</span>';
 return '<span class="tag bad">识别失败</span>'}
@@ -1060,11 +1278,11 @@ esc(r.title||r.name)+'</b>'+esc(sub||r.name)+'<br>'+tagOf(r)+
 '<button class="ghost" onclick="skipItem('+i+')">跳过</button></div></div></div>'}).join('')}
 let lastResults=[];
 async function poll(){const j=await (await fetch('/api/scrape/status')).json();
-lastResults=j.results||[];renderStats(j.stats);renderResults(lastResults);
+lastResults=j.results||[];renderDirStats(j.dir_stats);renderResults(lastResults);
 log.textContent=(j.log&&j.log.length)?j.log.join('\n'):'暂无日志';
 log.scrollTop=log.scrollHeight;
-if(j.running){setTimeout(poll,1500)}else{btnRun.disabled=false;btnMissing.disabled=false;
-if(lastResults.length)runMsg.textContent='刮削完成'}}
+if(j.running){setRunning(true);setTimeout(poll,1500)}else{setRunning(false);
+if(lastResults.length&&runMsg.textContent.includes('刮削中'))runMsg.textContent='刮削完成'}}
 async function itemAction(body){const j=await (await fetch('/api/scrape/item',{method:'POST',
 headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
 runMsg.textContent=(j.result&&j.result.message)||'';poll();return j}
