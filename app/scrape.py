@@ -408,19 +408,29 @@ TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMG = "https://image.tmdb.org/t/p/w500"
 
 
-def _tmdb_search(title, year, is_tv):
+def _tmdb_auth():
+    """TMDB 两种凭据都支持：32 位 API Key 走 api_key 参数，
+    v4 读取访问令牌（JWT）走 Authorization Bearer。返回 (params, headers)。"""
     key = (_cfg.get("tmdb_key") or "").strip()
     if not key:
         raise RuntimeError("还没填 TMDB API Key，请在刮削设置里填写保存")
+    if "." in key or len(key) > 40:
+        return {}, {"Authorization": f"Bearer {key}"}
+    return {"api_key": key}, {}
+
+
+def _tmdb_search(title, year, is_tv):
+    auth_params, auth_headers = _tmdb_auth()
     kinds = ["tv", "movie"] if is_tv else ["movie", "tv"]
     out = []
     with _http_client() as c:
         for kind in kinds:
-            params = {"api_key": key, "query": title, "language": "zh-CN",
+            params = {**auth_params, "query": title, "language": "zh-CN",
                       "include_adult": "false"}
             if year:
                 params["first_air_date_year" if kind == "tv" else "year"] = year
-            r = c.get(f"{TMDB_API}/search/{kind}", params=params)
+            r = c.get(f"{TMDB_API}/search/{kind}", params=params,
+                      headers=auth_headers)
             if r.status_code == 401:
                 raise RuntimeError("TMDB API Key 无效（401），请检查后重新保存")
             r.raise_for_status()
@@ -444,11 +454,12 @@ def _tmdb_search(title, year, is_tv):
 
 
 def _tmdb_detail(media_type, tmdb_id):
-    key = (_cfg.get("tmdb_key") or "").strip()
+    auth_params, auth_headers = _tmdb_auth()
     with _http_client() as c:
         r = c.get(f"{TMDB_API}/{media_type}/{tmdb_id}",
-                  params={"api_key": key, "language": "zh-CN",
-                          "append_to_response": "credits"})
+                  params={**auth_params, "language": "zh-CN",
+                          "append_to_response": "credits"},
+                  headers=auth_headers)
         r.raise_for_status()
         it = r.json()
     date = it.get("release_date") or it.get("first_air_date") or ""
