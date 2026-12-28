@@ -2,6 +2,11 @@
 # GitHub Actions 构建时通过 build-arg 传官方源 BASE_IMAGE=python:3.12-slim
 # （2026-12-24 实测构建机连不上 daocloud，构建直接超时失败）
 ARG BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+# Metatube 番号刮削引擎（官方镜像），只取二进制内置进本镜像，
+# 容器内由面板以子进程方式在本机端口拉起，不用再单独跑一个容器。
+# GitHub Actions 构建时可通过 build-arg 换镜像源。
+ARG METATUBE_IMAGE=ghcr.io/metatube-community/metatube-server:latest
+FROM ${METATUBE_IMAGE} AS metatube
 FROM ${BASE_IMAGE}
 
 ENV PYTHONUNBUFFERED=1 \
@@ -30,6 +35,7 @@ RUN pip install -r requirements.txt \
     && playwright install --with-deps chromium
 
 COPY app ./app
+COPY --from=metatube /metatube-server /usr/local/bin/metatube-server
 
 # 登录 profile 与调试截图保存在数据卷 /data 里
 VOLUME ["/data", "/strm"]

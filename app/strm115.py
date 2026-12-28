@@ -278,6 +278,12 @@ def sync_once(tree_name: str | None = None, force: bool = False) -> None:
     _state.update(last_sync=time.strftime("%Y-%m-%d %H:%M:%S"),
                   last_result=msg, tree=tree_name)
     log(msg)
+    # 封面刮削：开关开着时同步后自动补刮缺失封面（beta）
+    try:
+        from .scrape import auto_scrape_after_sync
+        auto_scrape_after_sync()
+    except Exception as exc:
+        log(f"自动刮削启动失败：{exc}")
 
 
 

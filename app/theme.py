@@ -157,6 +157,8 @@ SHELL_CSS = """
     box-shadow:0 12px 26px rgba(37,99,235,.35)}
   .big-nav.strm.on{background:linear-gradient(135deg,#f97316,#f43f5e);border-color:transparent;
     box-shadow:0 12px 26px rgba(249,115,22,.35)}
+  .big-nav.scrape.on{background:linear-gradient(135deg,#7c3aed,#2563eb);border-color:transparent;
+    box-shadow:0 12px 26px rgba(124,58,237,.35)}
   .big-nav.on .big-title{color:#fff}
   .big-nav.on .big-desc{color:rgba(255,255,255,.85)}
   .big-nav.on .big-ic{background:rgba(255,255,255,.22)}
@@ -253,7 +255,9 @@ def topbar_html(logo: str, update: bool = False) -> str:
 
 
 def sidebar_html(active: str) -> str:
-    """active: 'magnet' 或 'strm'。磁力转存页的子项带 id 供切换网盘。"""
+    """active: 'scrape' / 'strm' / 'magnet'。菜单顺序：封面刮削、115-STRM、磁力转存。
+    磁力转存页的子项带 id 供切换网盘。"""
+    scrape_on = " on" if active == "scrape" else ""
     strm_on = " on" if active == "strm" else ""
     magnet_on = " on" if active == "magnet" else ""
     if active == "magnet":
@@ -270,8 +274,12 @@ def sidebar_html(active: str) -> str:
   </div>"""
     return f"""
 <aside class="side-nav">
+  <a class="big-nav scrape{scrape_on}" href="/scrape">
+    <div class="big-ic">🎬</div>
+    <div><div class="big-title">封面刮削</div><div class="big-desc">TMDB · Metatube 内置</div></div>
+  </a>
   <a class="big-nav strm{strm_on}" href="/strm">
-    <div class="big-ic alt">🎬</div>
+    <div class="big-ic alt">📺</div>
     <div><div class="big-title">115-STRM</div><div class="big-desc">目录树生成 STRM</div></div>
   </a>
   <a class="big-nav magnet{magnet_on}" href="/">

@@ -22,5 +22,7 @@ services:
     volumes:
       # 迅雷登录态和转存记录，沿用旧项目目录，切换不丢登录
       - /path/to/magnet-115-strm/data:/data
-      # STRM 输出目录，Emby 媒体库指向这里
+      # STRM 输出目录，Emby 媒体库指向这里。
+      # 封面刮削也写这个目录（poster.jpg / movie.nfo），必须可写；
+      # 面板里填的 STRM 目录是容器内路径（如 /strm/电影）。
       - /path/to/strm:/strm
