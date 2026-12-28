@@ -553,38 +553,67 @@ def _douban_search(title, year, is_tv):
     return out
 
 
-def _douban_detail(douban_id):
+def _douban_detail(douban_id, media_type="movie"):
     cache_key = ("detail", str(douban_id))
     hit = _douban_cache.get(cache_key)
     if hit and hit[0] > time.time():
         return dict(hit[1])
-    r = _douban_get(f"https://movie.douban.com/subject/{douban_id}/")
-    html = r.text
-    def grab(pat, default=""):
-        m = re.search(pat, html, re.S)
-        return re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else default
-    title = grab(r'<span property="v:itemreviewed">(.*?)</span>')
-    year = grab(r'<span class="year">\((\d{4})\)</span>')
-    score = grab(r'<strong class="ll rating_num" property="v:average">'
-                 r'([\d.]+)</strong>')
-    overview = grab(r'<span property="v:summary"[^>]*>(.*?)</span>')
-    overview = re.sub(r"\s+", " ", overview).strip()
-    poster = grab(r'<img src="(https://img\d+\.doubanio\.com/[^"]+)"'
-                  r'[^>]*title="点击看更多海报"')
-    if not poster:
-        poster = grab(r'id="mainpic".*?<img src="([^"]+)"')
-    # 海报换大图
-    poster = re.sub(r"/view/photo/s_ratio_poster/", "/view/photo/l_ratio_poster/",
-                    poster)
-    genres = re.findall(r'<span property="v:genre">(.*?)</span>', html)
-    actors = re.findall(r'<a href="/celebrity/\d+/" rel="v:starring">'
-                        r'(.*?)</a>', html)[:10]
-    info = {
-        "source": "豆瓣", "media_type": "movie", "id": str(douban_id),
-        "title": title, "year": int(year) if year.isdigit() else None,
-        "score": score, "overview": overview,
-        "genres": genres, "actors": actors, "poster_url": poster,
-    }
+    # 条目网页有反爬验证页，移动端 rexxar 接口可直连拿到完整数据
+    kind = "tv" if media_type == "tv" else "movie"
+    info = None
+    try:
+        r = _douban_get(
+            f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}")
+        d = r.json()
+        rating = (d.get("rating") or {}).get("value") or ""
+        poster = ((d.get("pic") or {}).get("large")
+                  or d.get("cover_url") or "")
+        poster = re.sub(r"/view/photo/[sm]_ratio_poster/",
+                        "/view/photo/l_ratio_poster/", poster)
+        year = str(d.get("year") or "")
+        info = {
+            "source": "豆瓣", "media_type": kind, "id": str(douban_id),
+            "title": d.get("title") or "",
+            "year": int(year) if year.isdigit() else None,
+            "score": rating, "overview": d.get("intro") or "",
+            "genres": d.get("genres") or [],
+            "actors": [a.get("name", "") for a in
+                       (d.get("actors") or [])[:10]],
+            "poster_url": poster,
+        }
+    except Exception:
+        info = None
+    if not info or not info.get("title"):
+        # 兜底：抓条目页（填了 Cookie 时更容易过反爬）
+        r = _douban_get(f"https://movie.douban.com/subject/{douban_id}/")
+        html = r.text
+
+        def grab(pat, default=""):
+            m = re.search(pat, html, re.S)
+            return re.sub(r"<[^>]+>", "", m.group(1)).strip() \
+                if m else default
+
+        year = grab(r'<span class="year">\((\d{4})\)</span>')
+        poster = grab(r'<img src="(https://img\d+\.doubanio\.com/[^"]+)"'
+                      r'[^>]*title="点击看更多海报"')
+        poster = re.sub(r"/view/photo/s_ratio_poster/",
+                        "/view/photo/l_ratio_poster/", poster)
+        info = {
+            "source": "豆瓣", "media_type": kind, "id": str(douban_id),
+            "title": grab(r'<span property="v:itemreviewed">(.*?)</span>'),
+            "year": int(year) if year.isdigit() else None,
+            "score": grab(r'<strong class="ll rating_num" '
+                          r'property="v:average">([\d.]+)</strong>'),
+            "overview": re.sub(
+                r"\s+", " ",
+                grab(r'<span property="v:summary"[^>]*>(.*?)</span>')).strip(),
+            "genres": re.findall(r'<span property="v:genre">(.*?)</span>',
+                                 html),
+            "actors": re.findall(
+                r'<a href="/celebrity/\d+/" rel="v:starring">(.*?)</a>',
+                html)[:10],
+            "poster_url": poster,
+        }
     _douban_cache[cache_key] = (time.time() + 86400, dict(info))
     return info
 
@@ -724,7 +753,7 @@ def scrape_one(path, query="", pick=None):
             if pick.get("source") == "Metatube":
                 info = _mt_detail(pick["provider"], pick["id"])
             elif pick.get("source") == "豆瓣":
-                info = _douban_detail(pick["id"])
+                info = _douban_detail(pick["id"], pick.get("media_type", "movie"))
                 info["media_type"] = pick.get("media_type", "movie")
             else:
                 info = _tmdb_detail(pick.get("media_type", "movie"),
@@ -771,7 +800,7 @@ def scrape_one(path, query="", pick=None):
             if src == "TMDB":
                 info = _tmdb_detail(top["media_type"], top["id"])
             else:
-                info = _douban_detail(top["id"])
+                info = _douban_detail(top["id"], top.get("media_type", "movie"))
                 info["media_type"] = top.get("media_type", "movie")
                 if not info.get("poster_url"):
                     info["poster_url"] = top.get("poster_url", "")
