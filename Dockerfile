@@ -37,8 +37,10 @@ RUN pip install -r requirements.txt \
 COPY app ./app
 COPY --from=metatube /metatube-server /usr/local/bin/metatube-server
 
-# 登录 profile 与调试截图保存在数据卷 /data 里
-VOLUME ["/data", "/strm"]
+# 登录 profile 与调试截图保存在数据卷 /data 里。
+# /strm 不声明 VOLUME：STRM 目录由用户按需挂载（可多个、路径任意），
+# 声明了会在未挂载 /strm 时自动生成空匿名卷。
+VOLUME ["/data"]
 
 EXPOSE 7280
 
