@@ -77,7 +77,7 @@ def _save_cfg() -> None:
 _state = {"running": False, "stop_requested": False, "log": [],
           "results": [], "dir_stats": [],
           "stats": {"total": 0, "has_poster": 0, "pending": 0, "failed": 0}}
-_lock = threading.Lock()
+_lock = threading.RLock()  # _log 会在持锁代码路径里被调用，必须可重入
 
 
 def _log(msg: str) -> None:
@@ -852,9 +852,9 @@ def run_scrape(only_missing=False, dirs=None) -> None:
                 fail += 1
                 _log(f"{it['name']} → {res.get('message', '识别失败')}")
         ds = _dir_stats(use_dirs, _state["results"])
+        final_stats = _stats_of(scan_dirs(use_dirs), _state["results"])
         with _lock:
-            _state["stats"] = _stats_of(scan_dirs(use_dirs),
-                                        _state["results"])
+            _state["stats"] = final_stats
             merged = {x["dir"]: x for x in _state["dir_stats"]}
             for x in ds:
                 merged[x["dir"]] = x
