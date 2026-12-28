@@ -74,7 +74,8 @@ def _save_cfg() -> None:
         pass
 
 
-_state = {"running": False, "log": [], "results": [], "dir_stats": [],
+_state = {"running": False, "stop_requested": False, "log": [],
+          "results": [], "dir_stats": [],
           "stats": {"total": 0, "has_poster": 0, "pending": 0, "failed": 0}}
 _lock = threading.Lock()
 
@@ -820,13 +821,20 @@ def run_scrape(only_missing=False, dirs=None) -> None:
         if _state["running"]:
             return
         _state["running"] = True
+        _state["stop_requested"] = False
         _state["results"] = []
     try:
         use_dirs = dirs or list(_cfg.get("dirs") or _DEFAULT_DIRS)
         items = scan_dirs(use_dirs)
         _log(f"扫描 {use_dirs}，共 {len(items)} 部")
         ok = fail = skip = 0
+        stopped = False
         for it in items:
+            with _lock:
+                if _state["stop_requested"]:
+                    stopped = True
+            if stopped:
+                break
             if it["has_poster"] and (_cfg.get("skip_existing")
                                      or only_missing):
                 skip += 1
@@ -851,10 +859,14 @@ def run_scrape(only_missing=False, dirs=None) -> None:
             for x in ds:
                 merged[x["dir"]] = x
             _state["dir_stats"] = list(merged.values())
-        _log(f"完成：成功 {ok}，失败 {fail}，跳过 {skip}")
+        if stopped:
+            _log(f"已停止刮削：成功 {ok}，失败 {fail}，跳过 {skip}")
+        else:
+            _log(f"完成：成功 {ok}，失败 {fail}，跳过 {skip}")
     finally:
         with _lock:
             _state["running"] = False
+            _state["stop_requested"] = False
 
 
 def auto_scrape_after_sync() -> None:
@@ -990,10 +1002,23 @@ def run(body: RunIn):
     return {"ok": True, "message": "已开始刮削"}
 
 
+@router.post("/api/scrape/stop")
+def stop():
+    with _lock:
+        if not _state["running"]:
+            return {"ok": False, "message": "没有正在进行的刮削"}
+        already = _state["stop_requested"]
+        _state["stop_requested"] = True
+    if not already:
+        _log("收到停止请求，当前片刮完即停")
+    return {"ok": True, "message": "正在停止，当前片刮完即停"}
+
+
 @router.get("/api/scrape/status")
 def status():
     with _lock:
         return {"ok": True, "running": _state["running"],
+                "stop_requested": _state["stop_requested"],
                 "log": list(_state["log"]),
                 "results": list(_state["results"]),
                 "dir_stats": list(_state["dir_stats"]),
@@ -1081,6 +1106,9 @@ box-shadow:0 6px 16px rgba(37,99,235,.25);transition:.15s;font-family:inherit}
 button:hover:not(:disabled){transform:translateY(-1px)}
 button:disabled{background:#94a3b8;box-shadow:none;cursor:wait}
 button.ghost{background:#eef2ff;color:#1d4ed8;border:1px solid #c7d2fe;box-shadow:none}
+button.danger{background:#dc2626;color:#fff;border:1px solid #dc2626;
+box-shadow:0 6px 16px rgba(220,38,38,.25)}
+button.danger:disabled{background:#94a3b8;border-color:#94a3b8;box-shadow:none;cursor:not-allowed}
 .cols{display:flex;gap:14px;flex-wrap:wrap}.cols>div{flex:1;min-width:230px}
 .inline{display:flex;gap:8px}.inline input{flex:1}.inline button{flex:none}
 .mt-ok{padding:12px 14px;border:1px solid #bbf7d0;border-radius:12px;background:#f0fdf4;
@@ -1184,13 +1212,9 @@ __SIDEBAR__
 <div style="display:flex;gap:10px;margin-top:4px">
 <button class="ghost" onclick="addDir('')">＋ 添加目录</button>
 <button class="run-btn" style="margin-left:auto" onclick="runAll()">全部刮削</button>
+<button class="danger" id="stopBtn" onclick="stopScrape()" disabled>⏹ 停止刮削</button>
 </div>
 <div class="msg" id="runMsg"></div>
-</div>
-<div class="card">
-<div class="card-head"><div class="ic">🖼️</div><h2>刮削结果预览</h2>
-<span class="desc">刮完先在这里看，错的点改名重刮</span></div>
-<div class="grid" id="grid"><div class="desc2">暂无结果，先点开始刮削。</div></div>
 </div>
 <div class="card">
 <div class="card-head"><div class="ic">📋</div><h2>刮削日志</h2></div>
@@ -1275,9 +1299,18 @@ const j=await (await fetch('/api/scrape/scan',{method:'POST',
 headers:{'Content-Type':'application/json'},
 body:JSON.stringify({only_missing:false,dirs:[v],save_dirs:false})})).json();
 renderDirStats(j.dir_stats);runMsg.textContent=j.message||('扫描完成：'+v)}
-function setRunning(r){document.querySelectorAll('.run-btn').forEach(b=>b.disabled=r)}
+let stopping=false;
+function setRunning(r){document.querySelectorAll('.run-btn').forEach(b=>b.disabled=r);
+stopBtn.disabled=!r||stopping}
+async function stopScrape(){stopping=true;stopBtn.disabled=true;
+runMsg.textContent='正在停止，当前片刮完即停…';
+try{const j=await (await fetch('/api/scrape/stop',{method:'POST'})).json();
+runMsg.textContent=j.message||'正在停止，当前片刮完即停…';
+if(j&&j.ok===false){stopping=false;setRunning(false)}}catch(e){
+runMsg.textContent='停止请求失败，请重试';stopping=false;stopBtn.disabled=false}
+poll()}
 async function startRun(onlyMissing,dirArr,saveDirs,label){
-await autoSaveDirs();setRunning(true);runMsg.textContent=label+'刮削中…';
+await autoSaveDirs();stopping=false;setRunning(true);runMsg.textContent=label+'刮削中…';
 const j=await (await fetch('/api/scrape/run',{method:'POST',
 headers:{'Content-Type':'application/json'},
 body:JSON.stringify({only_missing:onlyMissing,dirs:dirArr,save_dirs:saveDirs})})).json();
@@ -1288,42 +1321,14 @@ function runOne(row,onlyMissing){
 const v=row.querySelector('.dir-input').value.trim();
 if(!v){runMsg.textContent='先填目录路径';return}
 startRun(onlyMissing,[v],false,v+' ')}
-function tagOf(r){if(r.status==='ok')return '<span class="tag ok">刮削成功</span>';
-if(r.status==='multi')return '<span class="tag warn">多结果待确认</span>';
-return '<span class="tag bad">识别失败</span>'}
-function renderResults(list){if(!list||!list.length)return;
-grid.innerHTML=list.map((r,i)=>{
-const poster=r.poster?'<img src="'+esc(r.poster)+'&t='+Date.now()+'">':esc(r.title||r.name);
-const sub=[r.source,r.year,r.score?('评分 '+r.score):''].filter(Boolean).join(' · ');
-let cands='';
-if(r.candidates&&r.candidates.length){cands='<div class="cands">'+r.candidates.map((c,ci)=>
-'<button class="ghost" onclick="pickCand('+i+','+ci+')">'+esc(c.title)+
-(c.year?' ('+c.year+')':'')+' · 评分 '+esc(c.score)+'</button>').join('')+'</div>'}
-return '<div class="item"><div class="poster">'+poster+'</div><div class="meta"><b>'+
-esc(r.title||r.name)+'</b>'+esc(sub||r.name)+'<br>'+tagOf(r)+
-(r.message&&r.status!=='ok'?'<br>'+esc(r.message):'')+cands+
-'<div class="ops"><button class="ghost" onclick="rescrape('+i+')">改名重刮</button>'+
-'<button class="ghost" onclick="manualSearch('+i+')">手动搜索</button>'+
-'<button class="ghost" onclick="skipItem('+i+')">跳过</button></div></div></div>'}).join('')}
-let lastResults=[];
 async function poll(){const j=await (await fetch('/api/scrape/status')).json();
-lastResults=j.results||[];renderDirStats(j.dir_stats);renderResults(lastResults);
+renderDirStats(j.dir_stats);
 log.textContent=(j.log&&j.log.length)?j.log.join('\n'):'暂无日志';
 log.scrollTop=log.scrollHeight;
-if(j.running){setRunning(true);setTimeout(poll,1500)}else{setRunning(false);
-if(lastResults.length&&runMsg.textContent.includes('刮削中'))runMsg.textContent='刮削完成'}}
-async function itemAction(body){const j=await (await fetch('/api/scrape/item',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
-runMsg.textContent=(j.result&&j.result.message)||'';poll();return j}
-function rescrape(i){const r=lastResults[i];const q=prompt('输入正确片名或番号',r.number||r.title||'');
-if(q)itemAction({path:r.path,query:q})}
-function manualSearch(i){const r=lastResults[i];const q=prompt('手动搜索：输入片名或番号','');
-if(q)itemAction({path:r.path,query:q})}
-function pickCand(i,ci){const r=lastResults[i];
-itemAction({path:r.path,pick:r.candidates[ci]})}
-async function skipItem(i){await fetch('/api/scrape/skip',{method:'POST',
-headers:{'Content-Type':'application/json'},
-body:JSON.stringify({path:lastResults[i].path})});poll()}
+if(j.running){if(j.stop_requested)stopping=true;setRunning(true);setTimeout(poll,1500)}
+else{const wasStopping=stopping;stopping=false;setRunning(false);
+if(runMsg.textContent.includes('刮削中')||runMsg.textContent.includes('正在停止'))
+runMsg.textContent=wasStopping?'已停止刮削':'刮削完成'}}
 loadSettings();poll();
 </script>
 __THEME_JS__
