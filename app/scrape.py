@@ -17,7 +17,9 @@
 - 封面存 STRM 同目录 poster.jpg，可选生成 movie.nfo / tvshow.nfo。
 """
 
+import difflib
 import json
+import math
 import os
 import re
 import socket
@@ -329,24 +331,44 @@ def extract_number(name: str):
 _QUALITY_TAGS = re.compile(
     r"\b(2160p|1080p|720p|480p|4k|8k|hdr10?\+?|dolby|dovi|web-?dl|webrip|"
     r"bluray|blu-ray|bdrip|dvdrip|hdtv|remux|x26[45]|h\.?26[45]|hevc|avc|"
-    r"aac|dts|atmos|truehd|10bit|60fps|中字|国语|粤语|双语|简繁|字幕|"
+    r"aac|dts|atmos|truehd|10bit|60fps|ddp?\d(?:\.\d)?|dsnp|amzn|"
+    r"hmax|atvp|pmtp|中字|国语|粤语|双语|简繁|字幕|"
     r"完结|全集|高清|超清|蓝光|杜比|全景声)\b", re.I)
+
+# 季集标记：S02E01 / 第3集 / EP05，标记之后全是集名和噪声，整段截掉
+_EPISODE_MARK = re.compile(
+    r"(?:S\d{1,2}E\d{1,3}|S\d{1,2}(?=[.\s_\-\]]|$)|"
+    r"第\s*\d+\s*[集话期季]|EP\d{1,3}\b)", re.I)
 
 
 def parse_title(name: str):
     stem = Path(name).stem
-    is_tv = bool(re.search(r"S\d{1,2}E\d{1,3}|第\s*\d+\s*[集季]",
-                           stem, re.I))
+    m_ep = _EPISODE_MARK.search(stem)
+    is_tv = bool(m_ep)
+    if m_ep:
+        stem = stem[:m_ep.start()]
+    # 年份取最后一个（《1917》这类片名本身带年份时，发行年份在后面）；
+    # 年份之后通常是分辨率/来源/制作组噪声，整段截掉
     year = None
-    m = re.search(r"(19|20)\d{2}", stem)
-    if m:
-        year = int(m.group(0))
-        stem = stem[:m.start()] + " " + stem[m.end():]
-    stem = re.sub(r"S\d{1,2}E\d{1,3}.*$", " ", stem, flags=re.I)
+    years = list(re.finditer(r"(?:19|20)\d{2}", stem))
+    if years:
+        m = years[-1]
+        head = stem[:m.start()].strip(" ._-[]()（）【】")
+        if head:
+            year = int(m.group(0))
+            stem = stem[:m.start()]
+        elif len(years) == 1:
+            year = int(m.group(0))
+            stem = stem[m.end():]
+    # 画质/来源标签出现的位置起也截断（无年份命名时防噪声进片名）
+    m_q = _QUALITY_TAGS.search(stem)
+    if m_q and stem[:m_q.start()].strip(" ._-[]()（）【】"):
+        stem = stem[:m_q.start()]
     stem = _QUALITY_TAGS.sub(" ", stem)
     stem = re.sub(r"[\[\]【】()（）._\-]+", " ", stem)
     stem = re.sub(r"\s+", " ", stem).strip()
-    stem = re.sub(r"\s*(第\s*\d+\s*[集季]|EP?\s*\d+)$", "", stem, flags=re.I)
+    stem = re.sub(r"\s*(第\s*\d+\s*[集话期季]|EP?\s*\d+)$", "", stem,
+                  flags=re.I).strip()
     return stem, year, is_tv
 
 
@@ -440,31 +462,40 @@ def _tmdb_search(title, year, is_tv):
     out = []
     with _http_client() as c:
         for kind in kinds:
-            params = {**auth_params, "query": title, "language": "zh-CN",
-                      "include_adult": "false"}
-            if year:
-                params["first_air_date_year" if kind == "tv" else "year"] = year
-            r = c.get(f"{TMDB_API}/search/{kind}", params=params,
-                      headers=auth_headers)
-            if r.status_code == 401:
-                raise RuntimeError("TMDB API Key 无效（401），请检查后重新保存")
-            r.raise_for_status()
-            for it in r.json().get("results", [])[:5]:
+            # 带年份先搜；剧集文件名年份常是季年份而非首播年份，
+            # 搜不到再去掉年份重试，靠打分挑年份接近的
+            for use_year in ([year, None] if year else [None]):
+                params = {**auth_params, "query": title, "language": "zh-CN",
+                          "include_adult": "false"}
+                if use_year:
+                    params["first_air_date_year" if kind == "tv"
+                           else "year"] = use_year
+                r = c.get(f"{TMDB_API}/search/{kind}", params=params,
+                          headers=auth_headers)
+                if r.status_code == 401:
+                    raise RuntimeError(
+                        "TMDB API Key 无效（401），请检查后重新保存")
+                r.raise_for_status()
+                results = r.json().get("results", [])
+                if results:
+                    break
+            for it in results[:10]:
                 date = it.get("release_date") or it.get("first_air_date") or ""
                 out.append({
                     "source": "TMDB", "media_type": kind,
                     "id": str(it.get("id")),
                     "title": it.get("title") or it.get("name") or title,
+                    "original_title": (it.get("original_title")
+                                       or it.get("original_name") or ""),
                     "year": int(date[:4]) if date[:4].isdigit() else None,
                     "score": round(float(it.get("vote_average") or 0), 1),
+                    "popularity": float(it.get("popularity") or 0),
                     "overview": it.get("overview") or "",
                     "poster_url": (TMDB_IMG + it["poster_path"])
                     if it.get("poster_path") else "",
                 })
             if out:
                 break
-    out.sort(key=lambda x: (x["year"] != year if year else False,
-                            -x["score"]))
     return out
 
 
@@ -542,14 +573,14 @@ def _douban_search(title, year, is_tv):
             "source": "豆瓣", "media_type": it.get("type") or "movie",
             "id": str(it.get("id", "")),
             "title": it.get("title") or title,
+            "original_title": (it.get("original_title")
+                               or it.get("sub_title") or ""),
             "year": int(y) if str(y).isdigit() else None,
             "score": "", "overview": "",
             "poster_url": it.get("img") or "",
         })
-        if len(out) >= 5:
+        if len(out) >= 10:
             break
-    out.sort(key=lambda x: (x["year"] != year if year else False,
-                            x["media_type"] != ("tv" if is_tv else "movie")))
     _douban_cache[cache_key] = (time.time() + 3600, list(out))
     return out
 
@@ -736,13 +767,77 @@ def _apply_result(media, info):
             "status": "ok" if got else "failed",
             "message": "刮削成功" if got else "匹配到了但封面下载失败",
             "poster": "/api/scrape/poster?path="
-            + urllib.parse.quote(str(media)) if got else ""}
+            + urllib.parse.quote(str(media)) if got else "",
+            "_info": info}
 
 
 def _fail(media, title, source, message, number=""):
     return {"path": str(media), "name": media.name, "status": "failed",
             "title": title, "source": source, "score": "",
             "number": number, "message": message}
+
+
+# ---- 候选打分：标题相似度 + 年份 + 类型，最高分过阈值直接下 ----
+# 旧逻辑多结果且年份对不上就「待确认」，英文剧名文件名没年份，
+# 每集都卡住。文件名剧名和 TMDB 原名通常完全一致，打分能稳选。
+_MATCH_THRESHOLD = 60.0
+
+
+def _norm_title(s: str) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(s or "").lower())
+
+
+def _title_similarity(query: str, cand: dict) -> float:
+    q = _norm_title(query)
+    if not q:
+        return 0.0
+    best = 0.0
+    for name in (cand.get("title"), cand.get("original_title")):
+        n = _norm_title(name)
+        if not n:
+            continue
+        if n == q:
+            return 1.0
+        sim = difflib.SequenceMatcher(None, q, n).ratio()
+        if q in n or n in q:
+            # 一方包含另一方（如带季名/副标题），按长度比给高分
+            sim = max(sim, 0.75 + 0.25 * min(len(q), len(n))
+                      / max(len(q), len(n)))
+        best = max(best, sim)
+    return best
+
+
+def _score_candidate(query, year, is_tv, cand) -> float:
+    score = _title_similarity(query, cand) * 70
+    if year and cand.get("year"):
+        diff = abs(int(cand["year"]) - int(year))
+        if diff == 0:
+            score += 15
+        elif diff == 1:
+            score += 5
+        else:
+            score -= min(20, diff * 4)
+    want = "tv" if is_tv else "movie"
+    score += 10 if cand.get("media_type") == want else -15
+    pop = cand.get("popularity") or 0
+    if pop:
+        score += min(5.0, math.log10(pop + 1) * 2)
+    if cand.get("poster_url"):
+        score += 3
+    return score
+
+
+def _pick_best(cands, title, year, is_tv):
+    """返回 (最佳候选或 None, 最高分)。候选按分排序并写入 match_score。"""
+    scored = sorted(
+        ((_score_candidate(title, year, is_tv, c), c) for c in cands),
+        key=lambda x: -x[0])
+    for s, c in scored:
+        c["match_score"] = round(s, 1)
+    if not scored:
+        return None, 0.0
+    top_score, top = scored[0]
+    return (top if top_score >= _MATCH_THRESHOLD else None), top_score
 
 
 def scrape_one(path, query="", pick=None):
@@ -760,7 +855,9 @@ def scrape_one(path, query="", pick=None):
                 info = _tmdb_detail(pick.get("media_type", "movie"),
                                     pick["id"])
             return _apply_result(media, info)
-        number = extract_number(query or media.name)
+        # 带季集标记的是电视剧，不走番号识别（防剧名里的字母数字误判）
+        number = None if _EPISODE_MARK.search(media.name) \
+            else extract_number(query or media.name)
         if number:
             cands = _mt_search(number)
             if not cands:
@@ -781,6 +878,7 @@ def scrape_one(path, query="", pick=None):
                  "tmdb_only": ["TMDB"], "douban_only": ["豆瓣"]}.get(
                      mode, ["TMDB", "豆瓣"])
         errors = []
+        multi = None
         for src in order:
             try:
                 cands = (_tmdb_search(title, year, is_tv)
@@ -792,12 +890,20 @@ def scrape_one(path, query="", pick=None):
             if not cands:
                 errors.append(f"{src} 没查到《{title}》")
                 continue
-            top = cands[0]
-            if len(cands) > 1 and not (year and top.get("year") == year) \
-                    and not query:
-                return {"path": path, "name": media.name, "status": "multi",
-                        "title": title, "source": src, "score": "",
-                        "message": "多个结果待确认", "candidates": cands}
+            top, top_score = _pick_best(cands, title, year, is_tv)
+            if top is None and not query:
+                # 最高分都不过阈值：先记下，再试下一个数据源，
+                # 都不行才报待确认（手动搜索时直接取最高分）
+                if multi is None:
+                    multi = {"path": path, "name": media.name,
+                             "status": "multi", "title": title,
+                             "source": src, "score": "",
+                             "message": "多个结果待确认",
+                             "candidates": cands}
+                errors.append(f"{src} 匹配度不足（最高 {top_score:.0f} 分）")
+                continue
+            if top is None:
+                top = max(cands, key=lambda c: c.get("match_score", 0))
             if src == "TMDB":
                 info = _tmdb_detail(top["media_type"], top["id"])
             else:
@@ -808,6 +914,8 @@ def scrape_one(path, query="", pick=None):
                 if not info.get("title"):
                     info["title"] = top.get("title", title)
             return _apply_result(media, info)
+        if multi is not None:
+            return multi
         return _fail(media, title, order[0], "；".join(errors))
     except httpx.HTTPError as exc:
         return _fail(media, media.stem, "",
@@ -829,17 +937,53 @@ def run_scrape(only_missing=False, dirs=None) -> None:
         _log(f"扫描 {use_dirs}，共 {len(items)} 部")
         ok = fail = skip = 0
         stopped = False
+        # 同一部剧只刮一次：剧名 -> {dir, info}，后续集直接跳过；
+        # 集在不同目录（如分季文件夹）时复用已刮信息补封面，不再搜索
+        tv_done = {}
         for it in items:
             with _lock:
                 if _state["stop_requested"]:
                     stopped = True
             if stopped:
                 break
+            media = Path(it["path"])
+            show_title, _y, is_tv = parse_title(it["name"])
+            show_key = _norm_title(show_title) \
+                if is_tv and show_title else None
+            if show_key and show_key in tv_done:
+                done = tv_done[show_key]
+                if done.get("info") and not it["has_poster"] \
+                        and str(media.parent) != done.get("dir"):
+                    res = _apply_result(media, done["info"])
+                    info = res.pop("_info", None)
+                    with _lock:
+                        _state["results"].append(res)
+                    if res["status"] == "ok":
+                        ok += 1
+                        _log(f"{it['name']} → 同剧《{show_title}》已刮，"
+                             "复用封面")
+                    else:
+                        fail += 1
+                        _log(f"{it['name']} → "
+                             f"{res.get('message', '识别失败')}")
+                else:
+                    skip += 1
+                    _log(f"{it['name']} → 同剧《{show_title}》已刮，跳过")
+                continue
             if it["has_poster"] and (_cfg.get("skip_existing")
-                                     or only_missing):
+                                     or only_missing or show_key):
+                # 已有封面的剧整剧跳过，后续集不再逐集判断
+                if show_key:
+                    tv_done[show_key] = {"dir": str(media.parent),
+                                         "info": None}
                 skip += 1
                 continue
             res = scrape_one(it["path"])
+            info = res.pop("_info", None)
+            if show_key:
+                tv_done[show_key] = {"dir": str(media.parent),
+                                     "info": info
+                                     if res["status"] == "ok" else None}
             with _lock:
                 _state["results"].append(res)
             if res["status"] == "ok":
@@ -1028,6 +1172,7 @@ def status():
 @router.post("/api/scrape/item")
 def item(body: ItemIn):
     res = scrape_one(body.path, query=body.query, pick=body.pick)
+    res.pop("_info", None)
     with _lock:
         _state["results"] = [r for r in _state["results"]
                              if r.get("path") != body.path] + [res]
