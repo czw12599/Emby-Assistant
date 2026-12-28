@@ -343,18 +343,43 @@ def _http_client(timeout: float = 20) -> httpx.Client:
                         headers={"User-Agent": "magnet-115-strm/1.4"})
 
 
+# 日期型番号（PACO/一本道/10musume 用下划线，CARIB 用连字符）：
+# 文件名常见 112126_100-PACO、PACO-112126_100、010123_001 等写法，
+# 查询词统一成引擎认的日期_序号 / 日期-序号，不要把下划线改成连字符
+_DATE_BRANDS_UNDERSCORE = {"PACO", "1PONDO", "10MUSUME"}
+_DATE_BRANDS = _DATE_BRANDS_UNDERSCORE | {"CARIB"}
+
+
+def _date_number(date: str, seq: str, brand: str = ""):
+    month, day = int(date[:2]), int(date[2:4])
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    sep = "-" if brand.upper() == "CARIB" else "_"
+    return f"{date}{sep}{seq}"
+
+
 _NUMBER_PATTERNS = [
     (re.compile(r"FC2[-_ ]?PPV[-_ ]?(\d{6,8})", re.I),
      lambda m: f"FC2-PPV-{m.group(1)}"),
-    (re.compile(r"\b(HEYZO|CARIB|1PONDO|10MUSUME|PACO|MURA|KIN8)"
-                r"[-_ ]?(\d{3,8}(?:[-_]\d{2,4})?)", re.I),
-     lambda m: f"{m.group(1).upper()}-{m.group(2).replace('_', '-')}"),
+    # 品牌在后：112126_100-PACO / 010123-001-CARIB
+    (re.compile(r"\b(\d{6})[-_](\d{2,4})[-_ ]"
+                r"(PACO|1PONDO|10MUSUME|CARIB)\b", re.I),
+     lambda m: _date_number(m.group(1), m.group(2), m.group(3))),
+    # 品牌在前：PACO-112126_100 / 1PONDO010123_001 / CARIB-010123-001
+    (re.compile(r"\b(PACO|1PONDO|10MUSUME|CARIB)[-_ ]?"
+                r"(\d{6})[-_](\d{2,4})\b", re.I),
+     lambda m: _date_number(m.group(2), m.group(3), m.group(1))),
+    (re.compile(r"\b(HEYZO|MURA|KIN8)[-_ ]?(\d{3,8})", re.I),
+     lambda m: f"{m.group(1).upper()}-{m.group(2)}"),
     (re.compile(r"\b([A-Z]{2,6})[-_ ](\d{2,5})\b", re.I),
      lambda m: f"{m.group(1).upper()}-{m.group(2)}"),
     (re.compile(r"\b([A-Z]{3,6})(\d{3,4})\b", re.I),
      lambda m: f"{m.group(1).upper()}-{m.group(2)}"),
-    (re.compile(r"\b(\d{6})[-_](\d{3})\b"),
-     lambda m: f"{m.group(1)}-{m.group(2)}"),
+    # 裸日期型：下划线保留（一本道/PACO），连字符保留（CARIB）
+    (re.compile(r"\b(\d{6})_(\d{2,4})\b"),
+     lambda m: _date_number(m.group(1), m.group(2))),
+    (re.compile(r"\b(\d{6})-(\d{3})\b"),
+     lambda m: _date_number(m.group(1), m.group(2), "CARIB")),
 ]
 _NOT_NUMBER_PREFIX = {"MP4", "MKV", "AVI", "MOV", "ISO", "STRM", "H264",
                       "H265", "X264", "X265", "HEVC", "WEB", "HDR", "FHD",
@@ -368,6 +393,8 @@ def extract_number(name: str):
         if not m:
             continue
         num = fmt(m)
+        if not num:
+            continue
         if num.split("-")[0] in _NOT_NUMBER_PREFIX:
             continue
         if re.fullmatch(r"[A-Z]{2,6}-(19|20)\d{2}", num):
@@ -705,6 +732,8 @@ def _mt_search(number):
     with httpx.Client(timeout=60) as c:
         r = c.get(_mt_base() + "/v1/movies/search",
                   params={"q": number, "fallback": "true"})
+        if r.status_code == 404:
+            return []  # 引擎没查到该番号，不是网络/代理故障
         r.raise_for_status()
         data = r.json().get("data") or []
     out = []
@@ -892,6 +921,7 @@ def scrape_one(path, query="", pick=None):
     media = Path(path)
     if not _safe_exists(media):
         return _fail(media, media.stem, "", "文件不存在")
+    number = None
     try:
         if pick:
             if pick.get("source") == "Metatube":
@@ -910,7 +940,7 @@ def scrape_one(path, query="", pick=None):
             cands = _mt_search(number)
             if not cands:
                 return _fail(media, number, "Metatube",
-                             f"Metatube 没查到番号 {number}", number)
+                             f"没查到番号 {number}", number)
             top = cands[0]
             info = _mt_detail(top["provider"], top["id"]) \
                 if top.get("provider") and top.get("id") else top
@@ -965,6 +995,14 @@ def scrape_one(path, query="", pick=None):
         if multi is not None:
             return multi
         return _fail(media, title, order[0], "；".join(errors))
+    except httpx.HTTPStatusError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            if number:
+                return _fail(media, number, "Metatube",
+                             f"没查到番号 {number}", number)
+            return _fail(media, media.stem, "", "没查到（404）")
+        return _fail(media, media.stem, "",
+                     f"网络请求失败（检查代理设置）：{exc}")
     except httpx.HTTPError as exc:
         return _fail(media, media.stem, "",
                      f"网络请求失败（检查代理设置）：{exc}")
