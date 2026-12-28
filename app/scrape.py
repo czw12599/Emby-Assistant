@@ -182,43 +182,85 @@ def detect_proxy(raw: str):
 
 
 # ---- 内置 DoH 解析：绕开 TMDB 域名 DNS 污染 ----
+# 实测（2026-12-28）：旁路由 DNS 给的 IP 直连 TMDB 0.3s 通，腾讯 DoH
+# 给的 IP 连不通，阿里 DoH 要走 /resolve 接口。所以不盲信任何一家：
+# 系统 DNS + 两家 DoH 的候选 IP 全收集，TCP 探测 443，能通的按延迟
+# 排序优先。DNS 干净的环境走系统 IP，污染的环境自动落到 DoH IP。
 _DOH_HOSTS = {"api.themoviedb.org", "image.tmdb.org",
               "www.themoviedb.org", "api.tmdb.org"}
-_DOH_ENDPOINTS = ["https://dns.alidns.com/dns-query",
+_DOH_ENDPOINTS = ["https://dns.alidns.com/resolve",
                   "https://doh.pub/dns-query"]
-_doh_cache = {}          # host -> (过期时间戳, [ip, ...])
+_doh_cache = {}          # host -> (过期时间戳, [ip, ...] 已按可达性排序)
 _doh_lock = threading.Lock()
 _orig_getaddrinfo = socket.getaddrinfo
 _doh_installed = False
 
 
-def _doh_resolve(host: str):
-    """经公共 DoH 查 A 记录，返回 IP 列表；失败返回 []。带 TTL 缓存。"""
-    now = time.time()
-    with _doh_lock:
-        hit = _doh_cache.get(host)
-        if hit and hit[0] > now:
-            return list(hit[1])
-    ips, ttl = [], 600
+def _doh_query(host: str):
+    ips = []
     for ep in _DOH_ENDPOINTS:
         try:
             with httpx.Client(timeout=5, trust_env=False) as c:
-                r = c.get(ep, params={"name": host, "type": "A",
-                                      "ct": "application/dns-json"},
+                r = c.get(ep, params={"name": host, "type": "A"},
                           headers={"Accept": "application/dns-json"})
                 r.raise_for_status()
                 for ans in r.json().get("Answer", []):
                     if ans.get("type") == 1 and ans.get("data"):
                         ips.append(ans["data"])
-                        ttl = min(ttl, int(ans.get("TTL") or 600))
-            if ips:
-                break
         except Exception:
             continue
-    if ips:
-        with _doh_lock:
-            _doh_cache[host] = (now + max(60, min(ttl, 3600)), ips)
     return ips
+
+
+def _probe_ips(ips):
+    """并行 TCP 探测 443，返回 (可达按延迟排序, 不可达)。"""
+    results = {}
+
+    def probe(ip):
+        t = time.time()
+        try:
+            with socket.create_connection((ip, 443), timeout=2.5):
+                results[ip] = time.time() - t
+        except Exception:
+            results[ip] = None
+
+    threads = [threading.Thread(target=probe, args=(ip,), daemon=True)
+               for ip in ips]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=3)
+    ok = sorted([ip for ip in ips if results.get(ip) is not None],
+                key=lambda ip: results[ip])
+    bad = [ip for ip in ips if results.get(ip) is None]
+    return ok, bad
+
+
+def _doh_resolve(host: str):
+    """候选 IP（系统 DNS + DoH）探测排序后返回；失败返回 []。"""
+    now = time.time()
+    with _doh_lock:
+        hit = _doh_cache.get(host)
+        if hit and hit[0] > now:
+            return list(hit[1])
+    candidates = []
+    try:
+        for ans in _orig_getaddrinfo(host, 443, socket.AF_INET,
+                                     socket.SOCK_STREAM):
+            if ans[4][0] not in candidates:
+                candidates.append(ans[4][0])
+    except Exception:
+        pass
+    for ip in _doh_query(host):
+        if ip not in candidates:
+            candidates.append(ip)
+    if not candidates:
+        return []
+    ok, bad = _probe_ips(candidates[:8])
+    ordered = ok + bad
+    with _doh_lock:
+        _doh_cache[host] = (now + 600, ordered)
+    return ordered
 
 
 def _doh_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
