@@ -240,14 +240,25 @@ def parse_title(name: str):
     return stem, year, is_tv
 
 
+def _safe_exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
 def _poster_of(media: Path):
+    # 封面统一存同目录 poster.jpg（Emby 可识别），不拼超长文件名
     for n in POSTER_NAMES:
         p = media.parent / n
-        if p.exists():
+        if _safe_exists(p):
             return p
     for suf in ("-poster.jpg", ".jpg", "-thumb.jpg"):
-        p = media.parent / (media.stem + suf)
-        if p.exists():
+        name = media.stem + suf
+        if len(name.encode("utf-8", "ignore")) > 240:
+            continue
+        p = media.parent / name
+        if _safe_exists(p):
             return p
     return None
 
@@ -256,13 +267,26 @@ def scan_dirs(dirs):
     items = []
     for d in dirs:
         root = Path(d)
-        if not root.is_dir():
+        try:
+            is_dir = root.is_dir()
+        except OSError:
+            is_dir = False
+        if not is_dir:
             _log(f"目录不存在或未挂载：{d}")
             continue
-        for p in sorted(root.rglob("*")):
-            if p.is_file() and p.suffix.lower() in MEDIA_EXTS:
-                items.append({"path": str(p), "name": p.name,
-                              "has_poster": _poster_of(p) is not None})
+        try:
+            found = sorted(root.rglob("*"))
+        except OSError as exc:
+            _log(f"扫描目录失败 {d}：{exc}")
+            continue
+        for p in found:
+            try:
+                if p.is_file() and p.suffix.lower() in MEDIA_EXTS:
+                    items.append({"path": str(p), "name": p.name,
+                                  "has_poster": _poster_of(p) is not None})
+            except OSError as exc:
+                _log(f"跳过无法访问的文件 {p.name}：{exc}")
+                continue
     return items
 
 
@@ -455,7 +479,7 @@ def _fail(media, title, source, message, number=""):
 
 def scrape_one(path, query="", pick=None):
     media = Path(path)
-    if not media.exists():
+    if not _safe_exists(media):
         return _fail(media, media.stem, "", "文件不存在")
     try:
         if pick:
@@ -671,8 +695,11 @@ def skip(body: ItemIn):
 @router.get("/api/scrape/poster")
 def poster(path: str):
     media = Path(path)
-    roots = [Path(d).resolve() for d in (_cfg.get("dirs") or _DEFAULT_DIRS)]
-    resolved = str(media.resolve())
+    try:
+        roots = [Path(d).resolve() for d in (_cfg.get("dirs") or _DEFAULT_DIRS)]
+        resolved = str(media.resolve())
+    except OSError:
+        return HTMLResponse("无封面", status_code=404)
     allowed = any(resolved == str(r) or resolved.startswith(str(r) + os.sep)
                   for r in roots)
     p = _poster_of(media) if allowed else None
