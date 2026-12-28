@@ -571,10 +571,26 @@ def _poster_of(media: Path, generic_ok: bool = True):
     return None
 
 
+def _nfo_is_empty(path: Path, media: Path) -> bool:
+    """Emby 自己写的空 NFO：无 plot/outline 且标题等于文件名，
+    视为缺失，补缺失时重新刮并覆盖。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    def tag(name):
+        m = re.search(rf"<{name}>(.*?)</{name}>", text, re.S)
+        return re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
+    if tag("plot") or tag("outline"):
+        return False
+    title = tag("title")
+    return not title or title in (media.stem, media.name)
+
+
 def _nfo_of(media: Path, generic_ok: bool = True):
     p = _nfo_path(media)
     if _safe_exists(p):
-        return p
+        return None if _nfo_is_empty(p, media) else p
     if generic_ok:
         for n in ("movie.nfo", "tvshow.nfo"):
             p = media.parent / n
@@ -712,6 +728,13 @@ def _tmdb_detail(media_type, tmdb_id):
     return {
         "source": "TMDB", "media_type": media_type, "id": str(it.get("id")),
         "title": it.get("title") or it.get("name") or "",
+        "original_title": (it.get("original_title")
+                           or it.get("original_name") or ""),
+        "release_date": date,
+        "studio": ", ".join(c.get("name", "") for c in
+                            (it.get("production_companies")
+                             or it.get("networks") or [])[:3]
+                            if c.get("name")),
         "year": int(date[:4]) if date[:4].isdigit() else None,
         "score": round(float(it.get("vote_average") or 0), 1),
         "overview": it.get("overview") or "",
@@ -804,6 +827,10 @@ def _douban_detail(douban_id, media_type="movie"):
         info = {
             "source": "豆瓣", "media_type": kind, "id": str(douban_id),
             "title": d.get("title") or "",
+            "original_title": d.get("original_title") or "",
+            "release_date": (str(d.get("pubdate") or [ ""])[0]
+                             if isinstance(d.get("pubdate"), list)
+                             else str(d.get("pubdate") or ""))[:10],
             "year": int(year) if year.isdigit() else None,
             "score": rating, "overview": d.get("intro") or "",
             "genres": d.get("genres") or [],
@@ -890,6 +917,8 @@ def _mt_detail(provider, mid):
     return {
         "source": "Metatube", "provider": provider, "id": mid,
         "number": it.get("number", ""), "title": it.get("title") or "",
+        "release_date": date, "studio": it.get("maker") or "",
+        "director": it.get("director") or "",
         "year": int(date[:4]) if date[:4].isdigit() else None,
         "score": it.get("score") or "", "overview": it.get("summary") or "",
         "genres": it.get("genres") or [], "actors": it.get("actors") or [],
@@ -933,17 +962,46 @@ def _download_poster(url, dest, info=None) -> bool:
 def _write_nfo(media, info) -> None:
     is_tv = info.get("media_type") == "tv"
     root = "tvshow" if is_tv else "movie"
+    title = str(info.get("title") or "")
+    number = str(info.get("number") or "")
+    # 番号标题加番号前缀，对齐 Emby Metatube 插件格式
+    if number and not title.upper().startswith(number.upper()):
+        title = f"{number} {title}".strip()
+    date = str(info.get("release_date") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        date = ""
+    overview = str(info.get("overview") or "")
+    # FC2 等源站 summary 恒空，插件用「配信開始日 日期」当简介兜底
+    outline = overview or (f"配信開始日 {date}"
+                           if number and date else "")
     parts = [f"<{root}>",
-             f"  <title>{xml_escape(str(info.get('title') or ''))}</title>"]
-    if info.get("number"):
+             f"  <title>{xml_escape(title)}</title>"]
+    original = str(info.get("original_title") or "")
+    if original and original != title:
+        parts.append(f"  <originaltitle>{xml_escape(original)}"
+                     "</originaltitle>")
+    if number:
         parts.append("  <uniqueid type=\"metatube\">"
-                     f"{xml_escape(str(info['number']))}</uniqueid>")
+                     f"{xml_escape(number)}</uniqueid>")
     if info.get("year"):
         parts.append(f"  <year>{info['year']}</year>")
+    if date:
+        parts.append(f"  <premiered>{date}</premiered>")
+        parts.append(f"  <releasedate>{date}</releasedate>")
     if info.get("score"):
         parts.append(f"  <rating>{info['score']}</rating>")
-    if info.get("overview"):
-        parts.append(f"  <plot>{xml_escape(str(info['overview']))}</plot>")
+    if outline:
+        parts.append(f"  <outline>{xml_escape(outline)}</outline>")
+    if overview:
+        parts.append(f"  <plot>{xml_escape(overview)}</plot>")
+    elif outline:
+        parts.append(f"  <plot>{xml_escape(outline)}</plot>")
+    if info.get("studio"):
+        parts.append(f"  <studio>{xml_escape(str(info['studio']))}"
+                     "</studio>")
+    if info.get("director"):
+        parts.append("  <director>"
+                     f"{xml_escape(str(info['director']))}</director>")
     for g in info.get("genres") or []:
         parts.append(f"  <genre>{xml_escape(str(g))}</genre>")
     for a in info.get("actors") or []:
