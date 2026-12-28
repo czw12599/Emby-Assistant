@@ -48,6 +48,7 @@ _cfg = {
     "auto_scrape": True,
     "make_nfo": True,
     "skip_existing": True,
+    "skip_failed": True,
     "source_mode": "tmdb_first",
     "douban_cookie": "",
     "dirs": list(_DEFAULT_DIRS),
@@ -74,6 +75,53 @@ def _save_cfg() -> None:
         os.chmod(_CFG_FILE, 0o600)
     except Exception:
         pass
+
+
+_FAILED_FILE = config.DATA_DIR / "scrape-failed.json"
+_failed = {}
+try:
+    _loaded = json.loads(_FAILED_FILE.read_text(encoding="utf-8"))
+    if isinstance(_loaded, dict):
+        _failed = {str(k): v for k, v in _loaded.items()
+                   if isinstance(v, dict)}
+except Exception:
+    pass
+
+
+def _save_failed() -> None:
+    try:
+        _FAILED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _FAILED_FILE.write_text(
+            json.dumps(_failed, ensure_ascii=False, indent=1),
+            encoding="utf-8")
+    except Exception as exc:
+        print(f"[scrape] 失败记录保存失败：{exc}", flush=True)
+
+
+def _record_failed(path: str, reason: str) -> None:
+    with _lock:
+        _failed[str(path)] = {
+            "name": Path(path).name, "reason": reason or "识别失败",
+            "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        _save_failed()
+
+
+def _clear_failed(path: str) -> None:
+    with _lock:
+        if _failed.pop(str(path), None) is not None:
+            _save_failed()
+
+
+def _prune_failed() -> int:
+    """清理文件已改名/删除的记录；父目录不存在（未挂载）时保留。"""
+    gone = [p for p in _failed
+            if Path(p).parent.exists() and not _safe_exists(Path(p))]
+    if gone:
+        with _lock:
+            for p in gone:
+                _failed.pop(p, None)
+            _save_failed()
+    return len(gone)
 
 
 _state = {"running": False, "stop_requested": False, "log": [],
@@ -924,7 +972,7 @@ def scrape_one(path, query="", pick=None):
         return _fail(media, media.stem, "", str(exc))
 
 
-def run_scrape(only_missing=False, dirs=None) -> None:
+def run_scrape(only_missing=False, dirs=None, retry_failed=False) -> None:
     with _lock:
         if _state["running"]:
             return
@@ -935,7 +983,15 @@ def run_scrape(only_missing=False, dirs=None) -> None:
         use_dirs = dirs or list(_cfg.get("dirs") or _DEFAULT_DIRS)
         items = scan_dirs(use_dirs)
         _log(f"扫描 {use_dirs}，共 {len(items)} 部")
-        ok = fail = skip = 0
+        pruned = _prune_failed()
+        if pruned:
+            _log(f"清理失败记录 {pruned} 条（文件已改名/删除）")
+        skip_failed_on = bool(_cfg.get("skip_failed", True)) \
+            and not retry_failed
+        if skip_failed_on and _failed:
+            _log(f"失败记录 {len(_failed)} 部，本次跳过"
+                 "（点「补缺失」重试）")
+        ok = fail = skip = skip_failed = 0
         stopped = False
         # 同一部剧只刮一次：剧名 -> {dir, info}，后续集直接跳过；
         # 集在不同目录（如分季文件夹）时复用已刮信息补封面，不再搜索
@@ -960,10 +1016,13 @@ def run_scrape(only_missing=False, dirs=None) -> None:
                         _state["results"].append(res)
                     if res["status"] == "ok":
                         ok += 1
+                        _clear_failed(it["path"])
                         _log(f"{it['name']} → 同剧《{show_title}》已刮，"
                              "复用封面")
                     else:
                         fail += 1
+                        _record_failed(it["path"],
+                                       res.get("message", "识别失败"))
                         _log(f"{it['name']} → "
                              f"{res.get('message', '识别失败')}")
                 else:
@@ -977,6 +1036,13 @@ def run_scrape(only_missing=False, dirs=None) -> None:
                     tv_done[show_key] = {"dir": str(media.parent),
                                          "info": None}
                 skip += 1
+                _clear_failed(it["path"])
+                continue
+            if skip_failed_on and it["path"] in _failed:
+                if show_key:
+                    tv_done[show_key] = {"dir": str(media.parent),
+                                         "info": None}
+                skip_failed += 1
                 continue
             res = scrape_one(it["path"])
             info = res.pop("_info", None)
@@ -988,12 +1054,15 @@ def run_scrape(only_missing=False, dirs=None) -> None:
                 _state["results"].append(res)
             if res["status"] == "ok":
                 ok += 1
+                _clear_failed(it["path"])
                 _log(f"{it['name']} → {res['source']} 匹配成功，"
                      "poster.jpg 已保存")
             elif res["status"] == "multi":
+                _record_failed(it["path"], res.get("message", "多个结果待确认"))
                 _log(f"{it['name']} → 多个结果待确认")
             else:
                 fail += 1
+                _record_failed(it["path"], res.get("message", "识别失败"))
                 _log(f"{it['name']} → {res.get('message', '识别失败')}")
         ds = _dir_stats(use_dirs, _state["results"])
         final_stats = _stats_of(scan_dirs(use_dirs), _state["results"])
@@ -1004,9 +1073,11 @@ def run_scrape(only_missing=False, dirs=None) -> None:
                 merged[x["dir"]] = x
             _state["dir_stats"] = list(merged.values())
         if stopped:
-            _log(f"已停止刮削：成功 {ok}，失败 {fail}，跳过 {skip}")
+            _log(f"已停止刮削：成功 {ok}，失败 {fail}，跳过 {skip}，"
+                 f"失败跳过 {skip_failed}")
         else:
-            _log(f"完成：成功 {ok}，失败 {fail}，跳过 {skip}")
+            _log(f"完成：成功 {ok}，失败 {fail}，跳过 {skip}，"
+                 f"失败跳过 {skip_failed}")
     finally:
         with _lock:
             _state["running"] = False
@@ -1026,6 +1097,7 @@ class SettingsIn(BaseModel):
     auto_scrape: bool = True
     make_nfo: bool = True
     skip_existing: bool = True
+    skip_failed: bool = True
     source_mode: str = "tmdb_first"
     douban_cookie: str = ""
     dirs: list = []
@@ -1052,6 +1124,8 @@ def _public_settings():
             "auto_scrape": bool(_cfg.get("auto_scrape")),
             "make_nfo": bool(_cfg.get("make_nfo")),
             "skip_existing": bool(_cfg.get("skip_existing")),
+            "skip_failed": bool(_cfg.get("skip_failed", True)),
+            "failed_count": len(_failed),
             "source_mode": _cfg.get("source_mode") or "tmdb_first",
             "has_douban_cookie": bool(_cfg.get("douban_cookie")),
             "dirs": list(_cfg.get("dirs") or _DEFAULT_DIRS)}
@@ -1074,6 +1148,7 @@ def save_settings(body: SettingsIn):
     _cfg["auto_scrape"] = body.auto_scrape
     _cfg["make_nfo"] = body.make_nfo
     _cfg["skip_existing"] = body.skip_existing
+    _cfg["skip_failed"] = body.skip_failed
     if body.source_mode in ("tmdb_first", "douban_first",
                             "tmdb_only", "douban_only"):
         _cfg["source_mode"] = body.source_mode
@@ -1142,7 +1217,9 @@ def run(body: RunIn):
         dirs = [str(d).strip() for d in body.dirs if str(d).strip()] or None
     threading.Thread(target=run_scrape,
                      kwargs={"only_missing": body.only_missing,
-                             "dirs": dirs}, daemon=True).start()
+                             "dirs": dirs,
+                             "retry_failed": body.only_missing},
+                     daemon=True).start()
     return {"ok": True, "message": "已开始刮削"}
 
 
@@ -1173,6 +1250,10 @@ def status():
 def item(body: ItemIn):
     res = scrape_one(body.path, query=body.query, pick=body.pick)
     res.pop("_info", None)
+    if res["status"] == "ok":
+        _clear_failed(body.path)
+    else:
+        _record_failed(body.path, res.get("message", "识别失败"))
     with _lock:
         _state["results"] = [r for r in _state["results"]
                              if r.get("path") != body.path] + [res]
@@ -1346,6 +1427,7 @@ __SIDEBAR__
 <div class="switch" onclick="toggleSw('autoScrape')"><div class="sw" id="swAuto"></div>生成 STRM 时自动刮削</div>
 <div class="switch" onclick="toggleSw('makeNfo')"><div class="sw" id="swNfo"></div>同时生成 NFO 简介</div>
 <div class="switch" onclick="toggleSw('skipExisting')"><div class="sw" id="swSkip"></div>已有封面跳过</div>
+<div class="switch" onclick="toggleSw('skipFailed')"><div class="sw" id="swSkipFailed"></div>失败过的下次跳过</div>
 <button style="margin-left:auto" onclick="saveSettings()">💾 保存设置</button>
 </div>
 <div class="msg" id="setMsg"></div>
@@ -1371,10 +1453,11 @@ __SIDEBAR__
 </main>
 </div>
 <script>
-let S={autoScrape:true,makeNfo:true,skipExisting:true};
+let S={autoScrape:true,makeNfo:true,skipExisting:true,skipFailed:true};
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function renderSw(){swAuto.className='sw'+(S.autoScrape?' on':'');
-swNfo.className='sw'+(S.makeNfo?' on':'');swSkip.className='sw'+(S.skipExisting?' on':'')}
+swNfo.className='sw'+(S.makeNfo?' on':'');swSkip.className='sw'+(S.skipExisting?' on':'');
+swSkipFailed.className='sw'+(S.skipFailed?' on':'')}
 function toggleSw(k){S[k]=!S[k];renderSw()}
 function addDir(v){const d=document.createElement('div');d.className='dir-row';
 d.innerHTML='<input type="text" class="dir-input" placeholder="填容器内路径，如 /115网盘">'
@@ -1393,10 +1476,10 @@ d.querySelector('.btn-missing').onclick=()=>runOne(d,true);
 dirList.appendChild(d)}
 function dirs(){return [...document.querySelectorAll('.dir-input')].map(i=>i.value.trim()).filter(Boolean)}
 function payload(){return {tmdb_key:tmdbKey.value.trim(),proxy_ip:proxyIp.value.trim(),
-auto_scrape:S.autoScrape,make_nfo:S.makeNfo,skip_existing:S.skipExisting,
+auto_scrape:S.autoScrape,make_nfo:S.makeNfo,skip_existing:S.skipExisting,skip_failed:S.skipFailed,
 source_mode:sourceMode.value,douban_cookie:doubanCookie.value.trim(),dirs:dirs()}}
 async function loadSettings(){const j=await (await fetch('/api/scrape/settings')).json();
-const s=j.settings;S={autoScrape:s.auto_scrape,makeNfo:s.make_nfo,skipExisting:s.skip_existing};
+const s=j.settings;S={autoScrape:s.auto_scrape,makeNfo:s.make_nfo,skipExisting:s.skip_existing,skipFailed:s.skip_failed!==false};
 renderSw();proxyIp.value=s.proxy_ip||'';
 tmdbKey.placeholder=s.has_tmdb_key?('已保存 '+s.tmdb_key_masked+'，留空不改'):'填入 TMDB API Key';
 sourceMode.value=s.source_mode||'tmdb_first';
