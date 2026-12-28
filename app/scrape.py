@@ -967,7 +967,7 @@ def _write_nfo(media, info) -> None:
     # 番号标题加番号前缀，对齐 Emby Metatube 插件格式
     if number and not title.upper().startswith(number.upper()):
         title = f"{number} {title}".strip()
-    date = str(info.get("release_date") or "")
+    date = str(info.get("release_date") or "")[:10]
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
         date = ""
     overview = str(info.get("overview") or "")
