@@ -939,7 +939,7 @@ function renderIdx(){
   }else{
     idxDrives.innerHTML=idxStorages.map(st=>{
       const on=idxPaths.includes(st.mount_path);
-      return '<div class="idx-drive'+(on?' on':'')+'" onclick="toggleIdxPath(\''+st.mount_path.replace(/'/g,"\\'")+'\')"><span class="box">'+(on?'✓':'')+'</span>'+st.name+'</div>';
+      return '<div class="idx-drive'+(on?' on':'')+'" data-path="'+encodeURIComponent(st.mount_path)+'" onclick="toggleIdxPath(decodeURIComponent(this.dataset.path))"><span class="box">'+(on?'✓':'')+'</span>'+st.name+'</div>';
     }).join('');
   }
 }
