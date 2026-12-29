@@ -825,8 +825,8 @@ __SIDEBAR__
 <div id="idxMsg" style="margin-top:10px;font-size:14px;color:#2563eb;min-height:20px"></div>
 </div>
 <div class="card">
-<div class="card-head"><div class="ic">⏰</div><h2>自动任务</h2>
-<div class="switch" onclick="toggleAuto()"><span id="autoState">已关闭</span><div class="sw" id="autoSw"></div></div></div>
+<div class="card-head"><div class="ic">🎬</div><h2>115-STRM 自动生成</h2>
+<div class="switch" onclick="toggleAuto()"><span>自动任务</span><span id="autoState">已关闭</span><div class="sw" id="autoSw"></div></div></div>
 <div class="auto-row1">
 <div class="seg"><div id="segInterval" class="on" onclick="setMode('interval')">每隔几小时</div><div id="segDaily" onclick="setMode('daily')">每天固定时间</div></div>
 <select id="autoHours"><option value="1">每 1 小时</option><option value="2">每 2 小时</option><option value="3">每 3 小时</option><option value="4">每 4 小时</option><option value="5">每 5 小时</option><option value="6">每 6 小时</option></select>
@@ -837,15 +837,6 @@ __SIDEBAR__
 <span>结果 <b id="autoResult">-</b></span>
 <span>下次运行 <b id="autoNext">-</b></span>
 </div>
-<div class="auto-foot">
-<div class="hint">到点自动找最新目录树，变了才同步生成 STRM，没变就跳过。设置存数据卷，更新镜像不丢。</div>
-<button id="autoBtn" onclick="saveAuto()">保存设置</button>
-</div>
-<div id="autoMsg"></div>
-</div>
-<div class="card">
-<div class="card-head"><div class="ic">🎬</div><h2>115-STRM 自动生成</h2>
-<button id="syncBtn" onclick="syncNow()" style="width:auto;margin:0 0 0 auto;padding:9px 18px;font-size:14px">⟳ 立即同步</button></div>
 <div class="row"><span>AList</span><b id="alist">-</b></div>
 <div class="row"><span>115 挂载路径</span><b id="mount">-</b></div>
 <div class="row"><span>当前目录树</span><b id="tree">-</b></div>
@@ -853,7 +844,13 @@ __SIDEBAR__
 <div class="row"><span>结果</span><b id="result">-</b></div>
 <label>选择目录树文件</label>
 <select id="treeSel"></select>
+<div style="display:flex;gap:14px;margin-top:14px">
+<button id="syncBtn" class="idx-manual" style="flex:1;margin-top:0" onclick="syncNow()">⟳ 立即同步</button>
+<button id="autoBtn" class="idx-manual" style="flex:1;margin-top:0" onclick="saveAuto()">保存自动任务设置</button>
+</div>
 <button id="btn" onclick="sync()">立即生成 STRM</button>
+<div class="hint">到点自动找最新目录树，变了才同步生成 STRM，没变就跳过。设置存数据卷，更新镜像不丢。</div>
+<div id="autoMsg"></div>
 <div id="msg"></div>
 </div>
 <div class="footer">magnet-115-strm · <a href="https://github.com/czw12599/magnet-115-strm" target="_blank" rel="noopener">github.com/czw12599/magnet-115-strm</a></div>
@@ -995,7 +992,7 @@ async function saveAuto(){
         interval_hours:parseInt(autoHours.value),daily_time:autoTime.value})})).json();
     autoMsg.textContent=j.message;
   }catch(e){ autoMsg.textContent='请求失败：'+e; }
-  autoBtn.disabled=false; autoBtn.textContent='保存设置';
+  autoBtn.disabled=false; autoBtn.textContent='保存自动任务设置';
   refresh();
 }
 
