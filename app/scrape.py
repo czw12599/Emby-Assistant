@@ -1793,6 +1793,26 @@ if(j.running){if(j.stop_requested)stopping=true;setRunning(true);setTimeout(poll
 else{const wasStopping=stopping;stopping=false;setRunning(false);
 if(runMsg.textContent.includes('刮削中')||runMsg.textContent.includes('正在停止'))
 runMsg.textContent=wasStopping?'已停止刮削':'刮削完成'}}
+async function copyText(text){
+  try{await navigator.clipboard.writeText(text);return true}catch(e){}
+  try{const ta=document.createElement('textarea');ta.value=text;
+    ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
+    ta.select();const ok=document.execCommand('copy');ta.remove();return ok;
+  }catch(e){return false}
+}
+async function checkUpdate(){
+  const info=document.getElementById('updateInfo');
+  info.textContent='正在检查 …';
+  try{
+    const j=await (await fetch('/api/update-check')).json();
+    if(!j.ok){info.textContent='检查失败：'+(j.message||'');return}
+    if(!j.has_update){info.textContent='已是最新版 v'+j.current;return}
+    const copied=await copyText(j.update_command);
+    info.textContent='发现新版 v'+j.latest+'（当前 v'+j.current+'）'+
+      (copied?'，拉取命令已复制':'，命令：'+j.update_command);
+  }catch(e){info.textContent='检查失败：'+e}
+}
+document.getElementById('btnUpdate').onclick=checkUpdate;
 loadSettings();poll();
 </script>
 __THEME_JS__
