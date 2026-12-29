@@ -340,6 +340,134 @@ def sync_once(tree_name: str | None = None, force: bool = False) -> None:
 
 
 
+# 定时索引：只检测 STRM 驱动挂载，定时/手动触发索引更新，
+# 触发生成 STRM 文件到本地。设置存数据卷，更新镜像不丢。
+_IDX_FILE = Path(os.getenv("DATA_DIR", "/data")) / "index_auto.json"
+_idx = {"enabled": False, "interval_hours": 2, "paths": [],
+        "last_run": "", "last_result": "", "next_run": 0}
+try:
+    _saved_idx = json.loads(_IDX_FILE.read_text(encoding="utf-8"))
+    for _k in _idx:
+        if _k in _saved_idx:
+            _idx[_k] = _saved_idx[_k]
+except Exception:
+    pass
+_idx_running = False
+
+
+def _save_idx() -> None:
+    _IDX_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _IDX_FILE.write_text(json.dumps(_idx, ensure_ascii=False),
+                         encoding="utf-8")
+
+
+def _idx_status() -> dict:
+    nxt = float(_idx.get("next_run") or 0)
+    return {"enabled": bool(_idx["enabled"]),
+            "interval_hours": int(_idx["interval_hours"]),
+            "paths": list(_idx["paths"]),
+            "last_run": _idx["last_run"],
+            "last_result": _idx["last_result"],
+            "running": _idx_running,
+            "next_run": (time.strftime("%m-%d %H:%M", time.localtime(nxt))
+                         if _idx["enabled"] and nxt else "")}
+
+
+def _admin_get(path: str) -> dict:
+    for attempt in (0, 1):
+        req = urllib.request.Request(
+            f"{alist_url()}{path}",
+            headers={"Authorization": alist_token()} if alist_token() else {})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0 and _refresh_token():
+                continue
+            raise
+        if attempt == 0 and _token_expired(data) and _refresh_token():
+            continue
+        return data
+    return data
+
+
+def strm_storages() -> list[dict]:
+    """只返回 STRM 驱动的挂载（driver=strm）。"""
+    data = _admin_get("/api/admin/storage/list?page=1&per_page=200")
+    if data.get("code") != 200:
+        raise RuntimeError(f"读取挂载失败：{data.get('message')}")
+    out = []
+    for st in (data.get("data") or {}).get("content") or []:
+        if str(st.get("driver") or "").strip().lower() == "strm":
+            mount = str(st.get("mount_path") or "").strip()
+            if mount:
+                out.append({"mount_path": mount,
+                            "name": mount.strip("/") or mount})
+    return out
+
+
+def _index_once(paths: list[str]) -> str:
+    if not paths:
+        return "未勾选要索引的 STRM 挂载，已跳过"
+    data = http_json(f"{alist_url()}/api/admin/index/update",
+                     {"paths": paths, "max_depth": 20})
+    if data.get("code") != 200:
+        raise RuntimeError(f"触发索引失败：{data.get('message')}")
+    deadline = time.time() + 1800
+    while time.time() < deadline:
+        time.sleep(3)
+        prog = _admin_get("/api/admin/index/progress")
+        if prog.get("code") != 200:
+            raise RuntimeError(f"查询索引进度失败：{prog.get('message')}")
+        d = prog.get("data") or {}
+        if d.get("is_done"):
+            if d.get("error"):
+                raise RuntimeError(f"索引出错：{d['error']}")
+            return (f"成功（{'、'.join(p.strip('/') for p in paths)}，"
+                    f"共索引 {d.get('obj_count', 0)} 个文件）")
+    return "索引仍在进行中（已等待 30 分钟），下次定时前请留意"
+
+
+def _idx_run(trigger: str) -> None:
+    global _idx_running
+    if _idx_running:
+        return
+    _idx_running = True
+    try:
+        _idx["last_result"] = _index_once(list(_idx["paths"]))
+    except Exception as exc:
+        _idx["last_result"] = f"失败：{exc}"
+    finally:
+        _idx_running = False
+        _idx["last_run"] = time.strftime("%m-%d %H:%M")
+        if _idx["enabled"]:
+            _idx["next_run"] = time.time() + int(_idx["interval_hours"]) * 3600
+        try:
+            _save_idx()
+        except Exception:
+            pass
+        log(f"定时索引（{trigger}）：{_idx['last_result']}")
+
+
+def _idx_loop() -> None:
+    while True:
+        try:
+            if _idx["enabled"] and _idx["paths"]:
+                if not _idx.get("next_run"):
+                    _idx["next_run"] = (time.time()
+                                        + int(_idx["interval_hours"]) * 3600)
+                    _save_idx()
+                elif time.time() >= float(_idx["next_run"]) and not _idx_running:
+                    threading.Thread(target=_idx_run, args=("定时",),
+                                     daemon=True, name="index-auto").start()
+        except Exception as exc:
+            log(f"定时索引检查出错：{exc}")
+        time.sleep(20)
+
+
+threading.Thread(target=_idx_loop, daemon=True, name="index-loop").start()
+
+
 router = APIRouter()
 
 
@@ -352,7 +480,7 @@ def strm_status() -> dict:
     return {"alist": alist_url(), "username": _cfg["username"],
             "has_token": bool(alist_token()),
             "has_password": bool(_cfg["password"]), "mount": ALIST_MOUNT,
-            "auto": _auto_status(), **_state}
+            "auto": _auto_status(), "index": _idx_status(), **_state}
 
 
 class AlistBody(BaseModel):
@@ -506,6 +634,46 @@ def strm_auto(body: AutoBody) -> dict:
     return {"ok": True, "message": "自动任务已关闭", "auto": _auto_status()}
 
 
+
+class IndexBody(BaseModel):
+    enabled: bool = False
+    interval_hours: int = 2
+    paths: list[str] = []
+
+
+@router.get("/api/strm/index/storages")
+def index_storages() -> dict:
+    try:
+        return {"ok": True, "storages": strm_storages()}
+    except Exception as exc:
+        return {"ok": False, "storages": [], "message": f"读取失败：{exc}"}
+
+
+@router.post("/api/strm/index/config")
+def index_config(body: IndexBody) -> dict:
+    hours = body.interval_hours if body.interval_hours in (1, 2, 6, 12) else 2
+    paths = [p if p.startswith("/") else "/" + p
+             for p in (x.strip() for x in body.paths) if p]
+    _idx.update(enabled=bool(body.enabled), interval_hours=hours, paths=paths)
+    _idx["next_run"] = (time.time() + hours * 3600) if body.enabled else 0
+    try:
+        _save_idx()
+    except Exception as exc:
+        return {"ok": False, "message": f"保存失败：{exc}"}
+    return {"ok": True, "message": "定时索引设置已保存",
+            "index": _idx_status()}
+
+
+@router.post("/api/strm/index/run")
+def index_run() -> dict:
+    if _idx_running:
+        return {"ok": False, "message": "正在索引中，请稍等"}
+    if not _idx["paths"]:
+        return {"ok": False, "message": "先勾选要索引的 STRM 挂载"}
+    threading.Thread(target=_idx_run, args=("手动",), daemon=True,
+                     name="index-manual").start()
+    return {"ok": True, "message": "已开始索引，稍等看状态"}
+
 STRM_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -589,6 +757,29 @@ body[data-theme="dark"] .auto-status{background:#0b1120;border-color:#1e293b;col
 body[data-theme="dark"] .auto-status b{color:#e2e8f0}
 body[data-theme="orange"] .auto-status{background:#fffaf3;border-color:#fde2c4;color:#a1805f}
 body[data-theme="orange"] .auto-status b{color:#3f2a17}
+
+.idx-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:4px}
+.idx-head h3{font-size:16.5px;margin:0;font-weight:700}
+.idx-head .desc{font-size:13px;color:var(--muted)}
+.idx-hr{border:0;border-top:1px dashed #e2e8f0;margin:20px 0 14px}
+.idx-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}
+.idx-row .seg{flex:1;min-width:300px}
+.idx-drives{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;margin-top:10px}
+.idx-drive{display:flex;align-items:center;gap:10px;padding:13px 15px;border:1.5px solid #e2e8f0;
+border-radius:12px;background:#f8fafc;font-size:15px;cursor:pointer}
+.idx-drive .box{width:22px;height:22px;border-radius:6px;border:2px solid #cbd5e1;flex:none;
+display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px}
+.idx-drive.on{border-color:#2563eb;background:#eff6ff}
+.idx-drive.on .box{background:#2563eb;border-color:#2563eb}
+.idx-manual{width:auto;padding:12px 28px;background:#fff;color:#2563eb;border:2px solid #2563eb;box-shadow:none}
+.idx-manual:hover:not(:disabled){background:#eff6ff}
+body[data-theme="orange"] .idx-drive.on{border-color:#ff8a3d;background:#fff3e8}
+body[data-theme="orange"] .idx-drive.on .box{background:#ff7a33;border-color:#ff7a33}
+body[data-theme="orange"] .idx-manual{color:#ff6a2b;border-color:#ff7a33}
+body[data-theme="orange"] .idx-manual:hover:not(:disabled){background:#fff3e8}
+body[data-theme="dark"] .idx-drive{background:#0b1120;border-color:#1e293b}
+body[data-theme="dark"] .idx-drive.on{background:#172554}
+body[data-theme="dark"] .idx-manual{background:transparent}
 </style></head><body>
 __TOPBAR__
 __SIDEBAR__
@@ -604,6 +795,20 @@ __SIDEBAR__
 <input type="password" id="alistPass" placeholder="AList 密码" autocomplete="current-password">
 <button id="alistBtn" onclick="saveAlist()">保存并测试连接</button>
 <div id="alistMsg" style="margin-top:14px;font-size:14px;color:#2563eb;min-height:20px;line-height:1.6"></div>
+<hr class="idx-hr">
+<div class="idx-head"><h3>🗂 定时索引</h3><span class="desc">自动触发生成 STRM 文件到本地</span></div>
+<div class="idx-row">
+<div class="switch" style="margin-left:0" onclick="toggleIdx()"><div class="sw" id="idxSw"></div><span id="idxState">已关闭</span></div>
+<span style="color:var(--muted);font-size:14px">间隔</span>
+<div class="seg" id="idxSeg">
+<div data-h="1" onclick="setIdxHours(1)">1 小时</div><div data-h="2" onclick="setIdxHours(2)">2 小时</div><div data-h="6" onclick="setIdxHours(6)">6 小时</div><div data-h="12" onclick="setIdxHours(12)">12 小时</div>
+</div></div>
+<label>要索引的网盘（只检测 STRM 驱动挂载）</label>
+<div class="idx-drives" id="idxDrives"><div class="hint">正在检测 STRM 挂载…</div></div>
+<div class="auto-status"><span>上次索引 <b id="idxLast">-</b></span><span>结果 <b id="idxResult">-</b></span><span>下次 <b id="idxNext">-</b></span></div>
+<button class="idx-manual" id="idxRunBtn" onclick="runIdx()">▶ 立即索引一次</button>
+<div class="hint">手动按钮点一次就立刻刷勾选的网盘，不用等定时；索引进行中按钮会显示进度，不能重复点。开关、间隔和勾选改完自动保存。</div>
+<div id="idxMsg" style="margin-top:10px;font-size:14px;color:#2563eb;min-height:20px"></div>
 </div>
 <div class="card">
 <div class="card-head"><div class="ic">⏰</div><h2>自动任务</h2>
@@ -656,6 +861,14 @@ async function refresh(){
     autoLast.textContent=j.auto.last_check||'-';
     autoResult.textContent=j.auto.last_result||'-';
     autoNext.textContent=j.auto.next_run||'-'; }
+  if(j.index){ if(!window._idxFilled){ window._idxFilled=true;
+      idxEnabled=!!j.index.enabled; idxHours=j.index.interval_hours||2;
+      idxPaths=j.index.paths||[]; renderIdx(); }
+    idxLast.textContent=j.index.last_run||'-';
+    idxResult.textContent=j.index.running?'索引中…':(j.index.last_result||'-');
+    idxNext.textContent=j.index.next_run||'-';
+    idxRunBtn.disabled=!!j.index.running;
+    idxRunBtn.textContent=j.index.running?'索引中…':'▶ 立即索引一次'; }
   tree.textContent=j.tree||'未同步'; last.textContent=j.last_sync||'-';
   result.textContent=j.last_result;
   btn.disabled=j.running; btn.textContent=j.running?'生成中…':'立即生成 STRM';
@@ -675,7 +888,7 @@ async function saveAlist(){
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({url:alistUrl.value,username:alistUser.value,password:alistPass.value})})).json();
     alistMsg.textContent=j.message;
-    if(j.ok){ alistPass.value=''; window._alistFilled=false; loadTrees(); }
+    if(j.ok){ alistPass.value=''; window._alistFilled=false; loadTrees(); loadIdxStorages(); }
   }catch(e){ alistMsg.textContent='请求失败：'+e; }
   alistBtn.disabled=false; alistBtn.textContent='保存并测试连接';
   refresh();
@@ -700,6 +913,54 @@ async function sync(){
   }catch(e){ msg.textContent='请求失败：'+e; }
   refresh();
 }
+
+let idxEnabled=false, idxHours=2, idxPaths=[], idxStorages=[];
+function renderIdx(){
+  idxSw.className='sw'+(idxEnabled?' on':'');
+  idxState.textContent=idxEnabled?'已开启':'已关闭';
+  document.querySelectorAll('#idxSeg div').forEach(d=>{
+    d.className=parseInt(d.dataset.h)===idxHours?'on':'';});
+  if(!idxStorages.length){
+    idxDrives.innerHTML='<div class="hint">没检测到 STRM 驱动挂载。先在 AList/OpenList 里添加 Strm 驱动存储，再回来刷新。</div>';
+  }else{
+    idxDrives.innerHTML=idxStorages.map(st=>{
+      const on=idxPaths.includes(st.mount_path);
+      return '<div class="idx-drive'+(on?' on':'')+'" onclick="toggleIdxPath(\''+st.mount_path.replace(/'/g,"\\'")+'\')"><span class="box">'+(on?'✓':'')+'</span>'+st.name+'</div>';
+    }).join('');
+  }
+}
+async function loadIdxStorages(){
+  try{
+    const j=await (await fetch('/api/strm/index/storages')).json();
+    idxStorages=j.storages||[];
+    if(!j.ok) idxMsg.textContent=j.message||'';
+  }catch(e){ idxStorages=[]; }
+  renderIdx();
+}
+async function saveIdx(){
+  try{
+    const j=await (await fetch('/api/strm/index/config',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({enabled:idxEnabled,interval_hours:idxHours,paths:idxPaths})})).json();
+    idxMsg.textContent=j.ok?'':j.message;
+  }catch(e){ idxMsg.textContent='保存失败：'+e; }
+  refresh();
+}
+function toggleIdx(){ idxEnabled=!idxEnabled; renderIdx(); saveIdx(); }
+function setIdxHours(h){ idxHours=h; renderIdx(); saveIdx(); }
+function toggleIdxPath(p){
+  idxPaths=idxPaths.includes(p)?idxPaths.filter(x=>x!==p):[...idxPaths,p];
+  renderIdx(); saveIdx();
+}
+async function runIdx(){
+  idxRunBtn.disabled=true; idxRunBtn.textContent='索引中…'; idxMsg.textContent='';
+  try{
+    const j=await (await fetch('/api/strm/index/run',{method:'POST'})).json();
+    idxMsg.textContent=j.message;
+  }catch(e){ idxMsg.textContent='请求失败：'+e; }
+  refresh();
+}
+
 let autoEnabled=false, autoMode='interval';
 function renderAuto(){
   autoSw.className='sw'+(autoEnabled?' on':'');
@@ -744,7 +1005,7 @@ async function checkUpdate(){
   }catch(e){ info.textContent='检查失败：'+e; }
 }
 document.getElementById('btnUpdate').onclick=checkUpdate;
-refresh(); loadTrees(); setInterval(refresh,5000);
+refresh(); loadTrees(); loadIdxStorages(); setInterval(refresh,5000);
 </script>__THEME_JS__</body></html>"""
 
 
