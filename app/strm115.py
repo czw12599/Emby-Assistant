@@ -401,14 +401,31 @@ def strm_storages() -> list[dict]:
         if str(st.get("driver") or "").strip().lower() == "strm":
             mount = str(st.get("mount_path") or "").strip()
             if mount:
+                try:
+                    addition = json.loads(st.get("addition") or "{}")
+                except Exception:
+                    addition = {}
+                src = [p.strip() for p in
+                       str(addition.get("paths") or "").split(",")
+                       if p.strip()]
                 out.append({"mount_path": mount,
-                            "name": mount.strip("/") or mount})
+                            "name": mount.strip("/") or mount,
+                            "index_paths": src or [mount]})
     return out
 
 
-def _index_once(paths: list[str]) -> str:
-    if not paths:
+def _index_once(mounts: list[str]) -> str:
+    if not mounts:
         return "未勾选要索引的 STRM 挂载，已跳过"
+    # 索引要刷 Strm 驱动的源目录（addition.paths），刷挂载本身索引不到文件，
+    # 也触发生成不了本地 STRM。
+    by_mount = {st["mount_path"]: st["index_paths"]
+                for st in strm_storages()}
+    paths: list[str] = []
+    for m in mounts:
+        for p in by_mount.get(m, [m]):
+            if p not in paths:
+                paths.append(p)
     data = http_json(f"{alist_url()}/api/admin/index/update",
                      {"paths": paths, "max_depth": 20})
     if data.get("code") != 200:
@@ -423,7 +440,7 @@ def _index_once(paths: list[str]) -> str:
         if d.get("is_done"):
             if d.get("error"):
                 raise RuntimeError(f"索引出错：{d['error']}")
-            return (f"成功（{'、'.join(p.strip('/') for p in paths)}，"
+            return (f"成功（{'、'.join(p.strip('/') for p in mounts)}，"
                     f"共索引 {d.get('obj_count', 0)} 个文件）")
     return "索引仍在进行中（已等待 30 分钟），下次定时前请留意"
 
