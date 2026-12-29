@@ -313,7 +313,7 @@ def detect_proxy(raw: str):
         if _test_proxy(url):
             return url, f"代理可用：{url}"
     return "", (f"在 {host} 上没探测到可用代理端口（试过 {ports}），"
-                "请确认 NaiLink 已开启局域网代理")
+                "请确认代理已开启局域网代理，或代理地址填的是带端口的完整地址")
 
 
 # ---- 内置 DoH 解析：绕开 TMDB 域名 DNS 污染 ----
