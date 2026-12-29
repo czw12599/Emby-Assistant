@@ -417,33 +417,30 @@ def strm_storages() -> list[dict]:
 def _index_once(mounts: list[str]) -> str:
     if not mounts:
         return "未勾选要索引的 STRM 挂载，已跳过"
-    # 索引要刷 Strm 驱动的源目录（addition.paths），刷挂载本身索引不到文件，
-    # 也触发生成不了本地 STRM。
-    by_mount = {st["mount_path"]: st["index_paths"]
-                for st in strm_storages()}
-    paths: list[str] = []
-    for m in mounts:
-        for p in by_mount.get(m, [m]):
-            if p not in paths:
-                paths.append(p)
-    data = http_json(f"{alist_url()}/api/admin/index/update",
-                     {"paths": paths, "max_depth": 20})
-    if data.get("code") != 200:
-        raise RuntimeError(f"触发索引失败：{data.get('message')}")
-    deadline = time.time() + 1800
-    while time.time() < deadline:
-        time.sleep(3)
-        prog = _admin_get("/api/admin/index/progress")
-        if prog.get("code") != 200:
-            raise RuntimeError(f"查询索引进度失败：{prog.get('message')}")
-        d = prog.get("data") or {}
-        if d.get("is_done"):
+    # OpenList「索引 / 手动扫描」：扫描路径填 Strm 驱动挂载路径，
+    # 递归访问目录触发生成 STRM 文件到本地。一次只能扫一个，逐个来。
+    for mount in mounts:
+        data = http_json(f"{alist_url()}/api/admin/scan/start",
+                         {"path": mount, "limit": 1})
+        if data.get("code") != 200:
+            raise RuntimeError(f"触发扫描失败（{mount}）：{data.get('message')}")
+        deadline = time.time() + 3600
+        while time.time() < deadline:
+            time.sleep(3)
+            prog = _admin_get("/api/admin/scan/progress")
+            if prog.get("code") != 200:
+                raise RuntimeError(f"查询扫描进度失败：{prog.get('message')}")
+            d = prog.get("data") or {}
             if d.get("error"):
-                raise RuntimeError(f"索引出错：{d['error']}")
-            return (f"成功（{'、'.join(p.strip('/') for p in mounts)}，"
-                    f"共索引 {d.get('obj_count', 0)} 个文件）")
-    return "索引仍在进行中（已等待 30 分钟），下次定时前请留意"
-
+                raise RuntimeError(f"扫描出错（{mount}）：{d['error']}")
+            done = d.get("is_done", d.get("done"))
+            if done is None:
+                done = not d.get("running", True)
+            if done:
+                break
+        else:
+            return "扫描仍在进行中（已等待 60 分钟），下次定时前请留意"
+    return f"成功（{'、'.join(p.strip('/') for p in mounts)}）"
 
 def _idx_run(trigger: str) -> None:
     global _idx_running
