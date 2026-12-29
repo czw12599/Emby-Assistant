@@ -1637,8 +1637,8 @@ __SIDEBAR__
 <button onclick="saveSettings()">💾 保存</button></div></div>
 <div><label>Metatube 番号刮削（已内置）</label>
 <div class="mt-ok" id="mtState">✅ 内置引擎运行中 · Emby 联动：插件服务器填 http://NAS的IP:8080/</div></div>
-<div><label>代理地址（填旁路由 IP，自动探测端口）</label>
-<div class="inline"><input type="text" id="proxyIp" placeholder="例如 192.168.110.3">
+<div><label>代理地址</label>
+<div class="inline"><input type="text" id="proxyIp" placeholder="一般不用填，空着就是直连">
 <button class="ghost" onclick="testProxy()">测试连接</button></div></div>
 </div>
 <div class="msg" id="proxyMsg"></div>

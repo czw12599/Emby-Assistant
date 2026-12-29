@@ -4,9 +4,6 @@ services:
     image: czw12599/magnet-115-strm:latest
     container_name: magnet-115-strm
     restart: unless-stopped
-    # 可选：番号引擎出网靠容器 DNS，国内 DNS 污染时把 dns 指向旁路由
-    # dns:
-    #   - 192.168.110.3
     ports:
       # 面板端口：磁力转存和 115-STRM 都在这个端口，标签页切换
       - "7280:7280"
