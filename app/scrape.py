@@ -16,8 +16,8 @@
   DNS（compose 里 dns 指向旁路由）或代理出网。
 - 封面逐部存「文件名-poster.jpg」、简介「文件名.nfo」（Emby 按文件名
   识别，一个目录多部片不互相覆盖）；电视剧写 poster.jpg + tvshow.nfo。
-- 内置引擎另开对外端口（默认 7281）代理转发到引擎 18080，Emby 的
-  Metatube 插件服务器填 http://NAS的IP:7281/ 即可联动识别，转发前
+- 内置引擎另开对外端口（默认 8080）代理转发到引擎 18080，Emby 的
+  Metatube 插件服务器填 http://NAS的IP:8080/ 即可联动识别，转发前
   自动拉起引擎，不用再单独跑 Metatube 容器。
 """
 
@@ -202,9 +202,9 @@ def ensure_metatube():
 
 
 # ---- Emby 联动：对外端口代理转发到内置引擎 ----
-# Emby 的 Metatube 插件服务器填 http://NAS的IP:7281/，点识别时请求
+# Emby 的 Metatube 插件服务器填 http://NAS的IP:8080/，点识别时请求
 # 先到这里，转发前确保引擎已拉起（懒启动对 Emby 透明）。
-METATUBE_PUBLIC_PORT = int(os.getenv("METATUBE_PUBLIC_PORT", "7281"))
+METATUBE_PUBLIC_PORT = int(os.getenv("METATUBE_PUBLIC_PORT", "8080"))
 _public_server = None
 
 
@@ -1636,7 +1636,7 @@ __SIDEBAR__
 <div class="inline"><input type="password" id="tmdbKey" placeholder="填入 TMDB API Key">
 <button onclick="saveSettings()">💾 保存</button></div></div>
 <div><label>Metatube 番号刮削（已内置）</label>
-<div class="mt-ok" id="mtState">✅ 内置引擎运行中 · Emby 联动：插件服务器填 http://NAS的IP:7281/</div></div>
+<div class="mt-ok" id="mtState">✅ 内置引擎运行中 · Emby 联动：插件服务器填 http://NAS的IP:8080/</div></div>
 <div><label>代理地址（填旁路由 IP，自动探测端口）</label>
 <div class="inline"><input type="text" id="proxyIp" placeholder="例如 192.168.110.3">
 <button class="ghost" onclick="testProxy()">测试连接</button></div></div>
@@ -1716,7 +1716,7 @@ sourceMode.value=s.source_mode||'tmdb_first';
 doubanCookie.placeholder=s.has_douban_cookie?'已保存，留空不改':'不填也能刮，抓多了可能被限';
 if(s.proxy_url)proxyMsg.textContent='当前代理：'+s.proxy_url;
 dirList.innerHTML='';(s.dirs&&s.dirs.length?s.dirs:['/strm']).forEach(addDir);scanDirs(true);
-if(j.metatube){const port=j.metatube.public_port||7281;
+if(j.metatube){const port=j.metatube.public_port||8080;
 const link='Emby 联动：Metatube 插件服务器填 http://NAS的IP:'+port+'/';
 if(!j.metatube.proxy_ok){mtState.className='mt-bad';
 mtState.textContent='⚠️ '+j.metatube.proxy_message}

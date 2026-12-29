@@ -42,6 +42,6 @@ COPY --from=metatube /metatube-server /usr/local/bin/metatube-server
 # 声明了会在未挂载 /strm 时自动生成空匿名卷。
 VOLUME ["/data"]
 
-EXPOSE 7280 7281
+EXPOSE 7280 8080
 
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7280}"]
