@@ -691,7 +691,7 @@ def index_run() -> dict:
 STRM_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>magnet-115-strm · 115-STRM</title>
+<title>Emby-Assistant · 115-STRM</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.ico">
 <style>
 :root{--blue:#2563eb;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--bg:#eef2f7;
@@ -853,7 +853,7 @@ __SIDEBAR__
 <div id="autoMsg"></div>
 <div id="msg"></div>
 </div>
-<div class="footer">magnet-115-strm · <a href="https://github.com/czw12599/magnet-115-strm" target="_blank" rel="noopener">github.com/czw12599/magnet-115-strm</a></div>
+<div class="footer">Emby-Assistant · <a href="https://github.com/czw12599/Emby-Assistant" target="_blank" rel="noopener">github.com/czw12599/Emby-Assistant</a></div>
 </div>
 </main>
 </div>

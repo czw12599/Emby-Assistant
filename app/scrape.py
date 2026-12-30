@@ -422,7 +422,7 @@ def _http_client(timeout: float = 20) -> httpx.Client:
     proxy = _cfg.get("proxy_url") or None
     return httpx.Client(proxy=proxy, timeout=timeout, follow_redirects=True,
                         trust_env=False,
-                        headers={"User-Agent": "magnet-115-strm/1.4"})
+                        headers={"User-Agent": "Emby-Assistant/1.4"})
 
 
 # 日期型番号（PACO/一本道/10musume 用下划线，CARIB 用连字符）：
@@ -1531,7 +1531,7 @@ def scrape_page():
 SCRAPE_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>magnet-115-strm · 封面刮削</title>
+<title>Emby-Assistant · 封面刮削</title>
 <link rel="icon" type="image/png" href="/favicon.ico">
 <style>
 :root{--blue:#2563eb;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--bg:#eef2f7;
@@ -1677,8 +1677,8 @@ __SIDEBAR__
 <div class="card-head"><div class="ic">📋</div><h2>刮削日志</h2></div>
 <div id="log">暂无日志</div>
 </div>
-<div class="footer">magnet-115-strm · 封面刮削 beta ·
-<a href="https://github.com/czw12599/magnet-115-strm" target="_blank" rel="noopener">github.com/czw12599/magnet-115-strm</a></div>
+<div class="footer">Emby-Assistant · 封面刮削 beta ·
+<a href="https://github.com/czw12599/Emby-Assistant" target="_blank" rel="noopener">github.com/czw12599/Emby-Assistant</a></div>
 </div>
 </main>
 </div>

@@ -1,10 +1,10 @@
-# magnet-115-strm
+# Emby-Assistant
 
 磁力转存 + 115-STRM + 封面刮削，三合一面板。一个容器搞定，浏览器打开就能用。
 
 把网盘里的影视文件变成 STRM，配合 Emby 等媒体库播放；再自动刮好封面和简介，媒体库打开就是整整齐齐的海报墙。
 
-交流群：[Telegram「magnet115 交流群」](https://t.me/+5FQq2XE1RnVkODNl)，使用问题和更新通知都在群里。
+交流群：[Telegram「Emby-Assistant 交流群」](https://t.me/+5FQq2XE1RnVkODNl)，使用问题和更新通知都在群里。
 
 ## 功能一览
 
@@ -18,7 +18,7 @@
   - 内置引擎另开 `8080` 端口联动 Emby：Emby 的 Metatube 插件服务器填 `http://NAS的IP:8080/`，点识别就能用。
 - **面板**：左侧功能区切换，右上角有检查更新按钮和主题切换（清爽浅色 / 深色科技 / 暖橙），选择会保存，刷新不丢。
 
-镜像同时发布在 Docker Hub（`czw12599/magnet-115-strm`，飞牛等 NAS 的镜像仓库里可直接搜索）和 GHCR。
+镜像同时发布在 Docker Hub（`czw12599/emby-assistant`，飞牛等 NAS 的镜像仓库里可直接搜索）和 GHCR。
 
 ## 前置准备
 
@@ -31,15 +31,15 @@
 ### 1. 建目录
 
 ```bash
-mkdir -p magnet-115-strm/data
-cd magnet-115-strm
+mkdir -p Emby-Assistant/data
+cd Emby-Assistant
 ```
 
 ### 2. 放入 docker-compose.yml
 
 把下面「docker-compose.yml」一节的内容存为 `docker-compose.yml`，改两个 volume 路径：
 
-- `/path/to/magnet-115-strm/data` → 数据目录（登录态、转存记录、各项设置都在这里，更新时不要动）
+- `/path/to/Emby-Assistant/data` → 数据目录（登录态、转存记录、各项设置都在这里，更新时不要动）
 - `/path/to/strm` → STRM 输出目录（Emby 等媒体库指向这里，封面和 NFO 也写在这里，必须可写）
 
 如果你的 STRM 分散在多个目录，可以像 compose 里注释的那样多挂几个目录进来，刮削页里逐个添加即可。
@@ -54,16 +54,16 @@ docker compose up -d
 
 ### 飞牛 NAS 用户
 
-在飞牛 Docker 的镜像仓库里搜索 `czw12599/magnet-115-strm` 可直接拉取。创建容器时端口映射 `7280:7280` 和 `8080:8080`（8080 是 Emby 联动端口），两个 volume 按上面 compose 填（数据目录和 STRM 输出目录），环境变量照抄即可。
+在飞牛 Docker 的镜像仓库里搜索 `czw12599/emby-assistant` 可直接拉取。创建容器时端口映射 `7280:7280` 和 `8080:8080`（8080 是 Emby 联动端口），两个 volume 按上面 compose 填（数据目录和 STRM 输出目录），环境变量照抄即可。
 
 ## docker-compose.yml
 
 ```yaml
 services:
-  magnet-115-strm:
+  Emby-Assistant:
     # Docker Hub 镜像，飞牛等 NAS 的镜像仓库里可直接搜索
-    image: czw12599/magnet-115-strm:latest
-    container_name: magnet-115-strm
+    image: czw12599/emby-assistant:latest
+    container_name: Emby-Assistant
     restart: unless-stopped
     ports:
       # 面板端口：三个功能都在这个端口，左侧功能区切换
@@ -84,7 +84,7 @@ services:
       TZ: "Asia/Shanghai"
     volumes:
       # 数据目录：登录态、转存记录、设置都在这里，更新时不要动
-      - /path/to/magnet-115-strm/data:/data
+      - /path/to/Emby-Assistant/data:/data
       # STRM 输出目录：Emby 媒体库指向这里，封面刮削也写这里，必须可写
       - /path/to/strm:/strm
       # 可选：STRM 分散在多个目录时，多挂几个进来，刮削页里逐个添加
@@ -126,7 +126,7 @@ services:
 ## 更新
 
 ```bash
-docker pull czw12599/magnet-115-strm:latest
+docker pull czw12599/emby-assistant:latest
 docker compose up -d
 ```
 

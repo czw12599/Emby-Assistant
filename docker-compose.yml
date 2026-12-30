@@ -1,8 +1,8 @@
 services:
-  magnet-115-strm:
+  Emby-Assistant:
     # Docker Hub 镜像，飞牛等 NAS 的镜像仓库里可直接搜索
-    image: czw12599/magnet-115-strm:latest
-    container_name: magnet-115-strm
+    image: czw12599/emby-assistant:latest
+    container_name: Emby-Assistant
     restart: unless-stopped
     ports:
       # 面板端口：磁力转存和 115-STRM 都在这个端口，标签页切换
@@ -23,7 +23,7 @@ services:
       TZ: "Asia/Shanghai"
     volumes:
       # 迅雷登录态和转存记录，沿用旧项目目录，切换不丢登录
-      - /path/to/magnet-115-strm/data:/data
+      - /path/to/Emby-Assistant/data:/data
       # STRM 输出目录，Emby 媒体库指向这里。
       # 封面刮削也写这个目录（文件名-poster.jpg / 文件名.nfo），必须可写；
       # 面板里填的 STRM 目录是容器内路径（如 /strm/电影）。

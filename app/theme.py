@@ -246,7 +246,7 @@ def topbar_html(logo: str, update: bool = False) -> str:
     return f"""
 <div class="topbar">
   <div class="logo">{logo}</div>
-  <div><h1>magnet-115-strm<span class="ver">v__APP_VERSION__</span></h1>
+  <div><h1>Emby-Assistant<span class="ver">v__APP_VERSION__</span></h1>
   <div class="sub">磁力转存到迅雷 / 115 网盘 · 115 目录树生成 STRM</div></div>
   <div class="top-actions">{upd}{THEME_BUTTON}</div>
 </div>
