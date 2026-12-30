@@ -419,6 +419,7 @@ def _index_once(mounts: list[str]) -> str:
         return "未勾选要索引的 STRM 挂载，已跳过"
     # OpenList「索引 / 手动扫描」：扫描路径填 Strm 驱动挂载路径，
     # 递归访问目录触发生成 STRM 文件到本地。一次只能扫一个，逐个来。
+    parts = []
     for mount in mounts:
         data = http_json(f"{alist_url()}/api/admin/scan/start",
                          {"path": mount, "limit": 1})
@@ -437,10 +438,15 @@ def _index_once(mounts: list[str]) -> str:
             if done is None:
                 done = not d.get("running", True)
             if done:
+                count = (d.get("obj_count") or d.get("count")
+                         or d.get("total") or d.get("num"))
+                name = mount.strip("/")
+                parts.append(f"{name} {count} 个文件" if count is not None
+                             else name)
                 break
         else:
             return "扫描仍在进行中（已等待 60 分钟），下次定时前请留意"
-    return f"成功（{'、'.join(p.strip('/') for p in mounts)}）"
+    return f"成功（{'、'.join(parts)}）"
 
 def _idx_run(trigger: str) -> None:
     global _idx_running
