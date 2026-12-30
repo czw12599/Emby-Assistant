@@ -906,9 +906,15 @@ class XunleiClient:
                         continue
                     used.add(new_name)
                     if old_name != new_name:
-                        await self._api_rename(
-                            page, url_tpl, headers,
-                            str(f.get("id") or ""), new_name)
+                        try:
+                            await self._api_rename(
+                                page, url_tpl, headers,
+                                str(f.get("id") or ""), new_name)
+                        except XunleiError as exc:
+                            # 改名被拒（如敏感词）不中断清理，
+                            # 记下原因继续删小文件
+                            done.append(f"{old_name} 改名被拒：{exc}")
+                            continue
                         done.append(f"{old_name} → {new_name}")
                 renamed = "、".join(done)
             if not small:

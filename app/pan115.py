@@ -447,10 +447,11 @@ class Pan115Client:
                     "https://webapi.115.com/files/batch_rename",
                     build_rename_payload(plan), cookie)
                 if not (isinstance(payload, dict) and payload.get("state")):
-                    raise Pan115Error(
-                        f"115 改名失败：{_err_text(payload)}", "rename")
-                renamed = "、".join(f"{old} → {new}"
-                                     for _fid, old, new in plan)
+                    # 改名被拒不中断清理，记下原因继续删小文件
+                    renamed = f"改名被拒：{_err_text(payload)}"
+                else:
+                    renamed = "、".join(f"{old} → {new}"
+                                         for _fid, old, new in plan)
         if not small:
             note = "种子里没有小于阈值的文件，无需清理"
             if renamed:
