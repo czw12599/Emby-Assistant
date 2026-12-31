@@ -443,6 +443,8 @@ def _date_number(date: str, seq: str, brand: str = ""):
 _NUMBER_PATTERNS = [
     (re.compile(r"FC2[-_ ]?PPV[-_ ]?(\d{6,8})", re.I),
      lambda m: f"FC2-PPV-{m.group(1)}"),
+    (re.compile(r"FC2[-_ ]?(\d{6,8})(?!\d)", re.I),
+     lambda m: f"FC2-{m.group(1)}"),
     # 品牌在后：112126_100-PACO / 010123-001-CARIB
     (re.compile(r"\b(\d{6})[-_](\d{2,4})[-_ ]"
                 r"(PACO|1PONDO|10MUSUME|CARIB)\b", re.I),
